@@ -43,6 +43,14 @@ pub fn ticks_to_duration(ticks: u32, sample_rate: u32) -> Duration {
     Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
 }
 
+pub(crate) fn media_latency_duration(ticks: u32, sample_rate: u32) -> Duration {
+    if ticks == 0 {
+        Duration::from_millis(u64::from(DEFAULT_LATENCY_MS))
+    } else {
+        ticks_to_duration(ticks, sample_rate)
+    }
+}
+
 /// Convert a `Duration` since epoch into a wrapping 32-bit Songcast timestamp.
 pub fn duration_to_ticks(elapsed: Duration, sample_rate: u32) -> u32 {
     let tps = u128::from(songcast_ticks_per_sec(sample_rate));
@@ -106,6 +114,15 @@ impl ClockSync {
         media_latency: u32,
         local_arrival: Instant,
     ) -> Instant {
+        self.observe_send_time(remote_timestamp, local_arrival)
+            + media_latency_duration(media_latency, self.sample_rate)
+    }
+
+    pub(crate) fn observe_send_time(
+        &mut self,
+        remote_timestamp: u32,
+        local_arrival: Instant,
+    ) -> Instant {
         let local_ns = local_arrival
             .saturating_duration_since(self.epoch)
             .as_nanos() as i128;
@@ -146,21 +163,14 @@ impl ClockSync {
             }
         }
 
-        let latency = if media_latency > 0 {
-            ticks_to_duration(media_latency, self.sample_rate)
-        } else {
-            Duration::from_millis(u64::from(DEFAULT_LATENCY_MS))
-        };
-
         let remote_elapsed_ticks = self.remote_unwrapped - self.base_remote;
         let remote_elapsed_ns = (remote_elapsed_ticks * 1_000_000_000) / tps;
         let target_ns = self.base_local_ns + remote_elapsed_ns + (self.smoothed_offset_ns as i128);
-        let base_instant = if target_ns >= 0 {
+        if target_ns >= 0 {
             self.epoch + Duration::from_nanos(target_ns as u64)
         } else {
             local_arrival
-        };
-        base_instant + latency
+        }
     }
 
     /// Estimated clock skew in PPM (`> 0` means remote clock runs faster than local).

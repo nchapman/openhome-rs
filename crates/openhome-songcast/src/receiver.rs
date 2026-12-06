@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::clock::ClockSync;
+use crate::clock::{ClockSync, media_latency_duration};
 use crate::error::SongcastError;
 use crate::ohm::{OhmAudio, OhmMessage, OhmMetatext, OhmTrack};
 use crate::reorder::{
@@ -147,8 +147,7 @@ impl SongcastReceiver {
             let mut last_track_seq: Option<u32> = None;
             let mut last_meta_seq: Option<u32> = None;
             let mut reorder = ReorderBuffer::new(config.max_backlog_frames);
-            let mut clock = ClockSync::new(48_000);
-            let mut current_rate: u32 = 48_000;
+            let mut timing = ReceiverTiming::new(48_000);
             // Unicast primary relays Audio/Track/Metatext to slaves (ohSongcast Broadcast()).
             let mut slaves: Vec<SocketAddrV4> = Vec::new();
 
@@ -233,8 +232,7 @@ impl SongcastReceiver {
                                                 frame,
                                                 arrival,
                                                 freshly_in_order,
-                                                &mut current_rate,
-                                                &mut clock,
+                                                &mut timing,
                                                 &events_tx,
                                             );
                                         }
@@ -250,15 +248,13 @@ impl SongcastReceiver {
                                     }
                                     PushOutcome::Duplicate => {}
                                     PushOutcome::Resynced(frame) => {
-                                        clock.reset(frame.sample_rate);
-                                        current_rate = frame.sample_rate;
+                                        timing.reset(frame.sample_rate);
                                         let _ = events_tx.try_send(ReceiverEvent::Resynced);
                                         emit_audio(
                                             frame,
                                             arrival,
                                             true,
-                                            &mut current_rate,
-                                            &mut clock,
+                                            &mut timing,
                                             &events_tx,
                                         );
                                     }
@@ -315,28 +311,73 @@ impl SongcastReceiver {
     }
 }
 
+struct ReceiverTiming {
+    clock: ClockSync,
+    rate: u32,
+    last_playout: Option<Instant>,
+    next_send_time: Option<Instant>,
+}
+
+impl ReceiverTiming {
+    fn new(rate: u32) -> Self {
+        Self {
+            clock: ClockSync::new(rate),
+            rate,
+            last_playout: None,
+            next_send_time: None,
+        }
+    }
+
+    fn reset(&mut self, rate: u32) {
+        if rate > 0 {
+            self.rate = rate;
+        }
+        self.clock.reset(self.rate);
+        self.last_playout = None;
+        self.next_send_time = None;
+    }
+
+    fn schedule(&mut self, frame: &OhmAudio, arrival: Instant, freshly_in_order: bool) -> Instant {
+        if frame.sample_rate > 0 && frame.sample_rate != self.rate {
+            self.reset(frame.sample_rate);
+        }
+        let send_time = if !freshly_in_order || frame.flags.is_resent() {
+            // A repair and the backlog it releases share one late arrival. Continue
+            // from the preceding ordered frame, without sampling the sender clock.
+            self.next_send_time.unwrap_or(arrival)
+        } else if frame.flags.is_timestamped() {
+            self.clock
+                .observe_send_time(frame.network_timestamp, arrival)
+        } else {
+            arrival
+        };
+        // ohSongcast/OhmSender.cpp:291-315 sends latency even with timestamp=0
+        // and TIMESTAMPED clear. ohPipeline/Av/Songcast/ProtocolOhBase.cpp:489-497
+        // converts MediaLatency using the current rate independently of that flag.
+        let target = send_time + media_latency_duration(frame.media_latency, self.rate);
+        // A smaller advertised delay must not move a frame ahead of its predecessor.
+        let playout = self.last_playout.map_or(target, |last| last.max(target));
+        self.last_playout = Some(playout);
+        self.next_send_time = Some(
+            send_time
+                + Duration::from_nanos(
+                    u64::from(frame.samples) * 1_000_000_000 / u64::from(self.rate),
+                ),
+        );
+        playout
+    }
+}
+
 fn emit_audio(
     frame: OhmAudio,
     arrival: Instant,
     freshly_in_order: bool,
-    current_rate: &mut u32,
-    clock: &mut ClockSync,
+    timing: &mut ReceiverTiming,
     events_tx: &mpsc::Sender<ReceiverEvent>,
 ) {
-    if frame.sample_rate != *current_rate && frame.sample_rate > 0 {
-        clock.reset(frame.sample_rate);
-        *current_rate = frame.sample_rate;
-    }
     let is_halt = frame.flags.is_halt();
-    // Only feed freshly-arrived, in-order, non-resent frames into ClockSync so
-    // late resends and drained reorder backlogs do not corrupt offset/skew.
-    let playout_at = if freshly_in_order && !frame.flags.is_resent() && frame.flags.is_timestamped()
-    {
-        clock.observe(frame.network_timestamp, frame.media_latency, arrival)
-    } else {
-        arrival
-    };
-    let skew_ppm = clock.skew_ppm();
+    let playout_at = timing.schedule(&frame, arrival, freshly_in_order);
+    let skew_ppm = timing.clock.skew_ppm();
     let _ = events_tx.try_send(ReceiverEvent::Audio {
         frame,
         playout_at,
@@ -344,6 +385,101 @@ fn emit_audio(
     });
     // Reset ClockSync after a HALT frame so long pauses (>174s) cannot wrap timestamps negative.
     if is_halt {
-        clock.reset(*current_rate);
+        timing.reset(timing.rate);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ohm::AudioFlags;
+
+    fn untimestamped(rate: u32, latency: u32) -> OhmAudio {
+        OhmAudio {
+            flags: AudioFlags(0),
+            samples: (rate / 100) as u16,
+            frame: 0,
+            network_timestamp: 0,
+            media_latency: latency,
+            media_timestamp: 0,
+            sample_start: 0,
+            samples_total: 0,
+            sample_rate: rate,
+            bit_rate: rate * 16,
+            volume_offset: 0,
+            bit_depth: 16,
+            channels: 1,
+            codec: "PCM".into(),
+            audio: vec![0; (rate / 100 * 2) as usize],
+        }
+    }
+
+    #[test]
+    fn untimestamped_sender_latency_and_repair() {
+        let now = Instant::now();
+        let mut timing = ReceiverTiming::new(48_000);
+        let (tx, mut rx) = mpsc::channel(1);
+        for (sample_rate, latency, delay_ms) in [(44_100, 1_128_960, 100), (48_000, 921_600, 75)] {
+            for (i, arrival_ms, expected_ms) in [
+                (0, 0, delay_ms),
+                (1, 60, delay_ms + 10),
+                (2, 60, delay_ms + 20),
+            ] {
+                let mut frame = untimestamped(sample_rate, latency);
+                frame.frame = i;
+                if i == 1 {
+                    frame.flags = AudioFlags(AudioFlags::RESENT);
+                }
+                emit_audio(
+                    frame,
+                    now + Duration::from_millis(arrival_ms),
+                    i == 0,
+                    &mut timing,
+                    &tx,
+                );
+                let ReceiverEvent::Audio {
+                    playout_at,
+                    skew_ppm,
+                    ..
+                } = rx.try_recv().unwrap()
+                else {
+                    panic!("expected audio")
+                };
+                assert_eq!(playout_at, now + Duration::from_millis(expected_ms));
+                assert_eq!(skew_ppm, 0.0);
+            }
+        }
+        assert_eq!(timing.clock.observations(), 0);
+    }
+
+    #[test]
+    fn latency_reduction_preserves_order_until_halt() {
+        let mut timing = ReceiverTiming::new(48_000);
+        let now = Instant::now();
+        let first = untimestamped(48_000, 2_457_600); // 200 ms
+        let first_at = timing.schedule(&first, now, true);
+        assert_eq!(first_at, now + Duration::from_millis(200));
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut halt = untimestamped(48_000, 0); // project default: 100 ms
+        halt.flags = AudioFlags(AudioFlags::HALT);
+        emit_audio(
+            halt,
+            now + Duration::from_millis(10),
+            true,
+            &mut timing,
+            &tx,
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(ReceiverEvent::Audio { playout_at, .. }) if playout_at == first_at)
+        );
+
+        // Even a resend starting a new stream must not inherit the old repair cursor or floor.
+        let mut restart = untimestamped(48_000, 0);
+        restart.flags = AudioFlags(AudioFlags::RESENT);
+        assert_eq!(
+            timing.schedule(&restart, now + Duration::from_millis(30), true),
+            now + Duration::from_millis(130)
+        );
     }
 }
