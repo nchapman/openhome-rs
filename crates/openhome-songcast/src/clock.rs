@@ -43,7 +43,8 @@ pub fn ticks_to_duration(ticks: u32, sample_rate: u32) -> Duration {
     Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64)
 }
 
-pub(crate) fn media_latency_duration(ticks: u32, sample_rate: u32) -> Duration {
+/// Advertised Songcast pipeline delay, with the default for an unspecified latency.
+pub fn media_latency_duration(ticks: u32, sample_rate: u32) -> Duration {
     if ticks == 0 {
         Duration::from_millis(u64::from(DEFAULT_LATENCY_MS))
     } else {
@@ -68,8 +69,8 @@ pub struct ClockSync {
     remote_unwrapped: i128,
     base_remote: i128,
     base_local_ns: i128,
-    /// Exponentially smoothed offset: `local_ns - remote_ns`.
-    smoothed_offset_ns: f64,
+    /// Lower envelope of arrival offsets, relative to the current clock anchor.
+    offset_ns: i128,
     /// Estimated clock skew in parts-per-million (`> 0` means sender clock runs faster than local).
     skew_ppm: f64,
     samples_seen: u64,
@@ -88,7 +89,7 @@ impl ClockSync {
             remote_unwrapped: 0,
             base_remote: 0,
             base_local_ns: 0,
-            smoothed_offset_ns: 0.0,
+            offset_ns: 0,
             skew_ppm: 0.0,
             samples_seen: 0,
         }
@@ -101,7 +102,7 @@ impl ClockSync {
         self.remote_unwrapped = 0;
         self.base_remote = 0;
         self.base_local_ns = 0;
-        self.smoothed_offset_ns = 0.0;
+        self.offset_ns = 0;
         self.skew_ppm = 0.0;
         self.samples_seen = 0;
     }
@@ -134,7 +135,7 @@ impl ClockSync {
                 self.remote_unwrapped = i128::from(remote_timestamp);
                 self.base_remote = self.remote_unwrapped;
                 self.base_local_ns = local_ns;
-                self.smoothed_offset_ns = 0.0;
+                self.offset_ns = 0;
                 self.skew_ppm = 0.0;
                 self.samples_seen = 1;
             }
@@ -147,25 +148,34 @@ impl ClockSync {
                 let remote_elapsed_ticks = self.remote_unwrapped - self.base_remote;
                 let remote_elapsed_ns = (remote_elapsed_ticks * 1_000_000_000) / tps;
                 let local_elapsed_ns = local_ns - self.base_local_ns;
-                let instant_offset_ns = (local_elapsed_ns - remote_elapsed_ns) as f64;
-
-                // Minimum-delay tracking / slow EWMA smoothing to reject UDP jitter spikes.
-                let alpha = if self.samples_seen < 16 { 0.25 } else { 0.05 };
-                self.smoothed_offset_ns += alpha * (instant_offset_ns - self.smoothed_offset_ns);
+                let arrival_offset = local_elapsed_ns - remote_elapsed_ns;
+                // Queueing can only delay reception. Take an earlier observation
+                // immediately (important for a late join), but let the minimum
+                // rise only at oscillator speeds, not with a burst of late UDP.
+                const MAX_CLOCK_PPM: i128 = 5000;
+                let delta_ns = i128::from(delta_ticks.max(0)) * 1_000_000_000 / tps;
+                let ceiling = self.offset_ns + delta_ns * MAX_CLOCK_PPM / 1_000_000 + 1;
+                self.offset_ns = arrival_offset.min(ceiling);
                 self.samples_seen += 1;
 
-                if local_elapsed_ns >= 500_000_000 {
-                    // Positive skew => remote ticks advance faster than local wall time.
-                    let diff_ns = (remote_elapsed_ns - local_elapsed_ns) as f64;
-                    let raw_ppm = (diff_ns / (local_elapsed_ns as f64)) * 1_000_000.0;
-                    self.skew_ppm = raw_ppm.clamp(-5000.0, 5000.0);
+                if arrival_offset <= ceiling && local_elapsed_ns >= 500_000_000 {
+                    // Measure frequency between low-delay arrivals only. If a
+                    // newly discovered floor implies an impossible oscillator,
+                    // replace the old anchor without pulling the playback rate.
+                    let ppm = -(arrival_offset as f64) * 1_000_000.0 / local_elapsed_ns as f64;
+                    if ppm.abs() <= MAX_CLOCK_PPM as f64 {
+                        self.skew_ppm = ppm;
+                    }
+                    self.base_remote = self.remote_unwrapped;
+                    self.base_local_ns = local_ns;
+                    self.offset_ns = 0;
                 }
             }
         }
 
         let remote_elapsed_ticks = self.remote_unwrapped - self.base_remote;
         let remote_elapsed_ns = (remote_elapsed_ticks * 1_000_000_000) / tps;
-        let target_ns = self.base_local_ns + remote_elapsed_ns + (self.smoothed_offset_ns as i128);
+        let target_ns = self.base_local_ns + remote_elapsed_ns + self.offset_ns;
         if target_ns >= 0 {
             self.epoch + Duration::from_nanos(target_ns as u64)
         } else {
@@ -205,6 +215,37 @@ mod tests {
 
         let wrapped = duration_to_ticks(Duration::from_millis(50), 44_100);
         assert_eq!(wrapped, latency_ms_to_ticks(50, 44_100));
+    }
+
+    #[test]
+    fn clock_does_not_steer_to_a_wifi_burst_or_keep_a_late_join_as_drift() {
+        let epoch = Instant::now();
+        let mut sync = ClockSync::with_epoch(48_000, epoch);
+        for ms in (0..=3000).step_by(5) {
+            let send = Duration::from_millis(ms);
+            // A delayed first batch, then a second delivery stall. In each case
+            // queued datagrams arrive together, in order, after the radio wakes.
+            let arrival = match ms {
+                0..=80 => 80,
+                2000..=2240 => 2240,
+                _ => ms,
+            };
+            let mapped = sync.observe_send_time(
+                duration_to_ticks(send, 48_000),
+                epoch + Duration::from_millis(arrival),
+            );
+            if ms >= 500 {
+                assert!(
+                    (mapped - epoch).abs_diff(send) < Duration::from_millis(2),
+                    "mapping at {ms} ms"
+                );
+                assert!(
+                    sync.skew_ppm().abs() < 2.0,
+                    "burst interpreted as {} ppm at {ms} ms",
+                    sync.skew_ppm()
+                );
+            }
+        }
     }
 
     #[test]

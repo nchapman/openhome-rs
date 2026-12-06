@@ -1581,6 +1581,7 @@ async fn songcast_drift_compensation_resync_and_source_handoff() {
 struct MarkerSink {
     times: Arc<std::sync::Mutex<Vec<Instant>>>,
     device_delay: Duration,
+    stall_after_second_marker: Duration,
 }
 
 impl MarkerSink {
@@ -1594,6 +1595,7 @@ struct MarkerStream {
     tail: Instant,
     markers: MarkerSink,
     high: bool,
+    stalled: bool,
 }
 
 impl AudioSink for MarkerSink {
@@ -1606,6 +1608,7 @@ impl AudioSink for MarkerSink {
             tail: Instant::now(),
             markers: self.clone(),
             high: false,
+            stalled: false,
         }))
     }
 }
@@ -1620,6 +1623,13 @@ impl SinkStream for MarkerStream {
         self.spec
     }
     fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
+        if !self.stalled
+            && !self.markers.stall_after_second_marker.is_zero()
+            && self.markers.count() == 2
+        {
+            self.stalled = true;
+            std::thread::sleep(self.markers.stall_after_second_marker);
+        }
         let frame_time =
             |n: usize| Duration::from_secs_f64(n as f64 / self.spec.sample_rate as f64);
         let frames = samples.chunks_exact(usize::from(self.spec.channels));
@@ -1648,16 +1658,28 @@ impl SinkStream for MarkerStream {
 
 #[tokio::test]
 async fn same_songcast_samples_present_together_at_start_and_in_steady_state() {
-    check_marker_presentation(8, 45).await;
+    check_marker_presentation(8, 45, 0).await;
 }
 
 #[tokio::test]
 async fn grouped_leader_with_a_deep_device_pipeline_keeps_playing_in_real_time() {
-    check_marker_presentation(135, 45).await;
-    check_marker_presentation(280, 85).await;
+    check_marker_presentation(135, 45, 0).await;
+    check_marker_presentation(280, 85, 0).await;
 }
 
-async fn check_marker_presentation(leader_ms: u64, follower_ms: u64) {
+#[tokio::test]
+async fn follower_recovers_before_next_marker_after_output_stall() {
+    // No halt, repair, rate change or reconnect. The write blocks long enough
+    // to exhaust the follower's previously queued PCM between pulses 2 and 3.
+    check_marker_presentation(8, 45, 300).await;
+}
+
+#[tokio::test]
+async fn follower_with_unavoidable_device_delay_still_renders_pcm() {
+    check_marker_presentation(8, 280, 0).await;
+}
+
+async fn check_marker_presentation(leader_ms: u64, follower_ms: u64, stall_ms: u64) {
     let mut wav = synth_wav(48_000, 72_000, 0.0);
     for frame in [480, 24_000, 60_000] {
         for i in frame..frame + 64 {
@@ -1678,6 +1700,7 @@ async fn check_marker_presentation(leader_ms: u64, follower_ms: u64) {
         ..Default::default()
     });
     let remote = Arc::new(MarkerSink {
+        stall_after_second_marker: Duration::from_millis(stall_ms),
         device_delay: Duration::from_millis(follower_ms),
         ..Default::default()
     });
@@ -1743,7 +1766,9 @@ async fn check_marker_presentation(leader_ms: u64, follower_ms: u64) {
         "{leader_ms}/{follower_ms} ms devices: same-sample presentation offsets (startup, steady x2, midstream join): {offsets:?}"
     );
     assert!(
-        offsets.iter().all(|&d| d < Duration::from_millis(25)),
+        offsets
+            .iter()
+            .all(|&d| d < Duration::from_millis(25 + follower_ms.saturating_sub(100))),
         "same-sample presentation offsets: {offsets:?}"
     );
 }

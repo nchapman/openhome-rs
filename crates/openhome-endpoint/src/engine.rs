@@ -1,5 +1,8 @@
 //! Dedicated playback engine worker for Playlist decoding and Songcast PCM reception.
 
+mod follower;
+use follower::FollowerOutput;
+
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,9 +12,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use openhome_audio::{
-    AudioError, AudioSink, DecodedStream, GainRamp, LoadCancel, PcmAdapter, PcmSpec, SinkStream,
+    AudioError, AudioSink, DecodedStream, GainRamp, LoadCancel, PcmSpec, SinkStream,
     VolumeCharacteristics as AudioVolumeChars, VolumeLevel, channel_gains as audio_channel_gains,
-    f32_into_pcm_be, pcm_be_into_f32,
+    f32_into_pcm_be,
 };
 use openhome_core::types::{
     ReceiverState, TrackDetails, TransportState, VolumeCharacteristics, VolumeState,
@@ -252,24 +255,12 @@ struct ActiveSongcast {
     last_spec: Option<PcmSpec>,
     last_details: Option<TrackDetails>,
     playing: bool,
-    prebuffered: bool,
-    drift_adapter: Option<PcmAdapter>,
-    drift_scratch: Vec<f32>,
+    output: FollowerOutput,
     last_reported_sec: u32,
 }
 
 /// Bound the amount of local PCM or startup silence retained for Songcast.
 const MAX_SONGCAST_PREBUFFER: Duration = Duration::from_millis(250);
-
-// The sender clock estimate alone cannot see drift between the two audio devices.
-// Pull the DAC queue toward the packet deadline over ~10 seconds (1 ms => 100 ppm).
-// A zero lead is also used for reordered/untimestamped frames: don't steer from it.
-fn follower_rate_ppm(skew: f64, queued: Duration, lead: Duration) -> f64 {
-    if queued.is_zero() || lead.is_zero() {
-        return skew;
-    }
-    skew + (queued.as_secs_f64() - lead.as_secs_f64()) * 100_000.0
-}
 
 fn send_songcast_halt(
     runtime: &tokio::runtime::Handle,
@@ -761,9 +752,7 @@ fn worker_loop(
                                         last_spec: None,
                                         last_details: None,
                                         playing: false,
-                                        prebuffered: false,
-                                        drift_adapter: None,
-                                        drift_scratch: Vec::new(),
+                                        output: FollowerOutput::default(),
                                         last_reported_sec: u32::MAX,
                                     });
                                 }
@@ -926,10 +915,7 @@ fn worker_loop(
                             if let Some(sink) = sc.sink.as_mut() {
                                 sink.flush();
                             }
-                            sc.prebuffered = false;
-                            if let Some(adapter) = sc.drift_adapter.as_mut() {
-                                adapter.reset();
-                            }
+                            sc.output.reset();
                             if sc.playing {
                                 sc.playing = false;
                                 let _ = ev_tx.send(EngineEvent::SongcastState {
@@ -951,10 +937,9 @@ fn worker_loop(
                         if !sc.last_spec.is_some_and(|s| s.is_sink_compatible(&spec)) {
                             // Drop old sink BEFORE opening new one to avoid EBUSY on exclusive devices.
                             sc.sink = None;
-                            sc.prebuffered = false;
-                            sc.drift_adapter = None;
                             match sink_factory.open(spec) {
                                 Ok(s) => {
+                                    sc.output = FollowerOutput::new(s.output_delay());
                                     sc.sink = Some(s);
                                     sc.last_spec = Some(spec);
                                 }
@@ -1015,67 +1000,26 @@ fn worker_loop(
                             });
                         }
 
-                        // Pre-buffer silence up to `playout_at` on stream start / resync so the
-                        // first real Songcast sample hits the DAC at the scheduled multiroom instant
-                        // and absorbs initial network jitter.
-                        let queued = sc
-                            .sink
-                            .as_ref()
-                            .map_or(Duration::ZERO, |s| s.output_delay());
-                        let lead = playout_at.saturating_duration_since(Instant::now());
-                        let rate_ppm = if sc.prebuffered {
-                            follower_rate_ppm(skew_ppm, queued, lead)
-                        } else {
-                            skew_ppm
+                        let Some(sink) = sc.sink.as_mut() else {
+                            continue;
                         };
-                        if !sc.prebuffered {
-                            sc.prebuffered = true;
-                            let lead = lead.saturating_sub(queued).min(MAX_SONGCAST_PREBUFFER);
-                            if lead >= Duration::from_millis(2)
-                                && let Some(sink) = sc.sink.as_mut()
-                            {
-                                let lead_frames =
-                                    ((lead.as_micros() * u128::from(spec.sample_rate)) / 1_000_000)
-                                        as usize;
-                                let silence_samples =
-                                    lead_frames * usize::from(spec.channels.max(1));
-                                if silence_samples > 0 {
-                                    pcm_scratch.clear();
-                                    pcm_scratch.resize(silence_samples, 0.0);
-                                    let _ = sink.write(&pcm_scratch);
-                                }
+                        if let Err(err) = sc.output.write(
+                            sink.as_mut(),
+                            &frame,
+                            playout_at,
+                            skew_ppm,
+                            &mut pcm_scratch,
+                            &mut gain_ramp,
+                        ) {
+                            let generation = sc.generation;
+                            if let Some(sc_owned) = songcast.take() {
+                                shutdown_songcast_nonblocking(&runtime, sc_owned);
                             }
-                        }
-
-                        pcm_be_into_f32(&frame.audio, frame.bit_depth, &mut pcm_scratch);
-                        if !pcm_scratch.is_empty() {
-                            // PcmAdapter bounds the combined clock/phase correction to ±500 ppm.
-                            let out_samples: &mut [f32] =
-                                if rate_ppm.is_finite() && rate_ppm.abs() >= 2.0 {
-                                    let adapter = sc.drift_adapter.get_or_insert_with(|| {
-                                        PcmAdapter::new(spec, spec.sample_rate, spec.channels)
-                                    });
-                                    adapter.set_rate_adjust_ppm(rate_ppm);
-                                    adapter.process(&pcm_scratch, &mut sc.drift_scratch);
-                                    &mut sc.drift_scratch
-                                } else {
-                                    &mut pcm_scratch
-                                };
-
-                            gain_ramp.apply(out_samples, spec.channels, spec.sample_rate);
-                            if let Some(sink) = sc.sink.as_mut()
-                                && let Err(err) = sink.write(out_samples)
-                            {
-                                let generation = sc.generation;
-                                if let Some(sc_owned) = songcast.take() {
-                                    shutdown_songcast_nonblocking(&runtime, sc_owned);
-                                }
-                                let _ = ev_tx.send(EngineEvent::Error {
-                                    generation,
-                                    message: err.to_string(),
-                                });
-                                break;
-                            }
+                            let _ = ev_tx.send(EngineEvent::Error {
+                                generation,
+                                message: err.to_string(),
+                            });
+                            break;
                         }
                     }
                     Some(ReceiverEvent::Track(t)) => {
@@ -1095,10 +1039,7 @@ fn worker_loop(
                         if let Some(sink) = sc.sink.as_mut() {
                             sink.flush();
                         }
-                        sc.prebuffered = false;
-                        if let Some(adapter) = sc.drift_adapter.as_mut() {
-                            adapter.reset();
-                        }
+                        sc.output.reset();
                     }
                     None => {
                         let generation = sc.generation;
@@ -1120,16 +1061,6 @@ mod tests {
     use super::*;
     use openhome_audio::NullSink;
     use openhome_songcast::SenderConfig;
-
-    #[test]
-    fn follower_queue_steering_consumes_late_audio_faster() {
-        let lead = Duration::from_millis(100);
-        let ms = Duration::from_millis(1);
-        assert!((follower_rate_ppm(12.0, lead + ms, lead) - 112.0).abs() < 0.001);
-        assert!((follower_rate_ppm(12.0, lead - ms, lead) + 88.0).abs() < 0.001);
-        assert_eq!(follower_rate_ppm(12.0, lead, Duration::ZERO), 12.0);
-        assert_eq!(follower_rate_ppm(12.0, Duration::ZERO, lead), 12.0);
-    }
 
     #[tokio::test]
     async fn engine_idle_commands_and_sender_helpers_behave_cleanly() {

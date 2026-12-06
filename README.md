@@ -12,7 +12,7 @@ Build OpenHome control points, embed a compliant renderer into your own audio en
 
 - **100% safe, pure Rust** — `#![forbid(unsafe_code)]` enforced workspace-wide; no C++ `ohNet`/`ohPipeline` FFI required.
 - **Modular by design** — Use the zero-network protocol core (`openhome-core`), the audio-engine-agnostic server/client/Songcast crates, the protocol-agnostic audio crate (`openhome-audio`), or the batteries-included endpoint (`openhome-endpoint`).
-- **Multi-room Songcast built in** — Supports `OHM` multicast, `OHU` unicast (with primary→slave relay and promotion), `OHZ` zone discovery, `playout_at` pre-buffering, and `skew_ppm` clock-drift compensation.
+- **Multi-room Songcast built in** — Supports `OHM` multicast, `OHU` unicast (with primary→slave relay and promotion), `OHZ` zone discovery, deadline-based prebuffering, frame trimming or silence insertion after sustained phase errors, and resampling for small clock-rate differences.
 - **Oracle-verified interop** — Cross-checked against Linn's `openhome/ohPipeline`, `openhome/ohSongcast`, and `medoc92/upmpdcli`, including real-world control-point quirks.
 
 ## Prerequisites & Platforms
