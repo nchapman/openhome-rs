@@ -87,6 +87,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # --repo: the job downloads artifacts only, so gh cannot infer
+          # the repository from the working directory.
           gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes
