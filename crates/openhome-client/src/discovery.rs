@@ -1,4 +1,4 @@
-//! SSDP discovery for OpenHome Media devices (`urn:av-openhome-org:device:Source:1`).
+//! SSDP discovery for OpenHome Media devices.
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -22,7 +22,7 @@ const MAX_CONCURRENT_FETCHES: usize = 16;
 /// Options controlling SSDP `M-SEARCH` discovery.
 #[derive(Debug, Clone)]
 pub struct DiscoveryOptions {
-    /// Search target (`ST`), defaults to `urn:av-openhome-org:device:Source:1`.
+    /// Search target (`ST`), defaults to `upnp:rootdevice`.
     pub st: String,
     /// `MX` max-wait seconds sent in the `M-SEARCH` header.
     pub mx_secs: u32,

@@ -15,6 +15,51 @@ use openhome_songcast::{AudioFormat, SenderConfig, SongcastSender};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[tokio::test]
+async fn description_and_unicast_sender_advertise_their_own_interfaces() {
+    let ssdp_ip = Ipv4Addr::new(192, 0, 2, 2);
+    let loopback = Ipv4Addr::LOCALHOST;
+    let any = Ipv4Addr::UNSPECIFIED;
+    let explicit = Ipv4Addr::new(192, 0, 2, 3);
+    for (http_ip, sender_addr, interface, override_ip, location, sender) in [
+        (any, None, loopback, None, ssdp_ip, loopback),
+        (any, Some(loopback), any, None, ssdp_ip, loopback),
+        (loopback, None, any, None, loopback, loopback),
+        (any, Some(loopback), any, Some(explicit), explicit, explicit),
+    ] {
+        let endpoint = OpenHomeEndpoint::start(EndpointConfig {
+            bind_addr: (http_ip, 0).into(),
+            advertise_host: override_ip.map(|ip| ip.to_string()),
+            ssdp: openhome_server::SsdpConfig {
+                multicast_addr: SocketAddrV4::new(loopback, 0),
+                interface: ssdp_ip,
+                ..Default::default()
+            },
+            songcast_sender_addr: sender_addr.map(|ip| SocketAddrV4::new(ip, 0)),
+            songcast_interface: interface,
+            ..EndpointConfig::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            endpoint.description_url(),
+            format!(
+                "http://{location}:{}/description.xml",
+                endpoint.local_addr().port()
+            )
+        );
+        assert!(
+            endpoint
+                .sender_uri()
+                .unwrap()
+                .starts_with(&format!("ohu://{sender}:")),
+            "{:?}",
+            endpoint.sender_uri()
+        );
+        endpoint.shutdown().await;
+    }
+}
+
 /// Build a valid 16-bit stereo PCM WAV file with `num_frames` frames.
 fn synth_wav(sample_rate: u32, num_frames: usize, amplitude: f32) -> Vec<u8> {
     let channels: u16 = 2;

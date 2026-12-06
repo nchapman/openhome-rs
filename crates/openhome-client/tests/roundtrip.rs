@@ -1040,6 +1040,10 @@ async fn ssdp_search_matrix_all_rootdevice_service_and_invalid_man() {
     assert_eq!(root[0].st, UPNP_ROOT_DEVICE);
     assert_eq!(root[0].usn, format!("{}::{UPNP_ROOT_DEVICE}", server.udn()));
     assert_eq!(root[0].max_age, Some(1800));
+    let identity = root[0].identity;
+    assert!(identity.boot_id.is_some());
+    assert!(identity.config_id.is_some());
+    assert!(all.iter().all(|response| response.identity == identity));
 
     // Standard RFC 2774 / UPnP DA 1.1 MAN header with `; ns=01` parameter must be accepted.
     let ns_man = format!(

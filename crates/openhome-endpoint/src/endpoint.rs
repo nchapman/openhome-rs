@@ -59,7 +59,8 @@ pub struct EndpointConfig {
     pub udn: Option<String>,
     /// HTTP bind address (e.g. `0.0.0.0:0` or `127.0.0.1:0`).
     pub bind_addr: SocketAddr,
-    /// Optional host/IP advertised in SSDP `LOCATION` and `description.xml`.
+    /// Optional host for the SSDP `LOCATION` URL. An IPv4 override also applies to the
+    /// unicast Songcast sender URI.
     pub advertise_host: Option<String>,
     /// SSDP discovery configuration.
     pub ssdp: SsdpConfig,
@@ -762,14 +763,19 @@ impl OpenHomeEndpoint {
                 .advertise_host
                 .as_deref()
                 .and_then(|h| h.parse::<Ipv4Addr>().ok())
-                .or_else(|| match config.bind_addr.ip() {
-                    IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
-                    _ => None,
-                })
-                .unwrap_or_else(default_outbound_ipv4);
+                .or_else(|| {
+                    // The sender advertises its bound address unless given an override.
+                    bind_addr
+                        .ip()
+                        .is_unspecified()
+                        .then(|| match config.bind_addr.ip() {
+                            IpAddr::V4(ip) if !ip.is_unspecified() => ip,
+                            _ => default_outbound_ipv4(),
+                        })
+                });
             let sc_sender = SongcastSender::bind(SenderConfig {
                 bind_addr,
-                advertise_ip: Some(advertise_ip),
+                advertise_ip,
                 interface: config.songcast_interface,
                 latency_ms: config.songcast_latency_ms,
                 history_frames: (config.songcast_latency_ms as usize / 2).clamp(250, 2048),

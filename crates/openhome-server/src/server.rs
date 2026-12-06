@@ -2,9 +2,12 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use openhome_core::DeviceDescription;
+use openhome_core::ssdp::{MAX_BOOT_ID, MAX_CONFIG_ID};
 use openhome_core::urn::DEVICE_SOURCE_1;
 use openhome_core::xml::encode_device_description;
 use tokio::net::TcpListener;
@@ -186,7 +189,7 @@ impl OpenHomeServerBuilder {
 
         let advertise_host = self
             .advertise_host
-            .unwrap_or_else(|| resolve_advertise_host(local_addr.ip()));
+            .unwrap_or_else(|| resolve_advertise_host(local_addr.ip(), &self.ssdp));
         let description_url = format!(
             "http://{}:{}/description.xml",
             format_host(&advertise_host),
@@ -197,16 +200,11 @@ impl OpenHomeServerBuilder {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let server_header = Arc::new(self.server_header);
-        let http_state = HttpState {
-            description_xml,
-            registry: registry.clone(),
-            events: events.clone(),
-            server_header: server_header.clone(),
-        };
-
         let (ssdp_addr, ssdp_task) = if self.ssdp.enabled {
+            let mut ssdp = self.ssdp;
+            resolve_ssdp_identity(&mut ssdp, &description_xml, &registry)?;
             let (runner, bound_addr) = SsdpRunner::bind(
-                &self.ssdp,
+                &ssdp,
                 description_url.clone(),
                 udn.clone(),
                 registry.service_type_urns(),
@@ -216,6 +214,13 @@ impl OpenHomeServerBuilder {
             (Some(bound_addr), Some(task))
         } else {
             (None, None)
+        };
+
+        let http_state = HttpState {
+            description_xml,
+            registry: registry.clone(),
+            events: events.clone(),
+            server_header: server_header.clone(),
         };
 
         let http_task = tokio::spawn(serve_http(listener, http_state, shutdown_rx));
@@ -425,6 +430,63 @@ impl Drop for OpenHomeServer {
     }
 }
 
+fn resolve_ssdp_identity(
+    config: &mut SsdpConfig,
+    description_xml: &[u8],
+    registry: &ServiceRegistry,
+) -> Result<(), ServerError> {
+    if config
+        .boot_id
+        .is_some_and(|id| !(1..=MAX_BOOT_ID).contains(&id))
+    {
+        return Err(ServerError::Config(format!(
+            "SSDP boot_id must be in 1..={MAX_BOOT_ID}"
+        )));
+    }
+    if config.config_id.is_some_and(|id| id > MAX_CONFIG_ID) {
+        return Err(ServerError::Config(format!(
+            "SSDP config_id must be in 0..={MAX_CONFIG_ID}"
+        )));
+    }
+    config.boot_id.get_or_insert_with(|| {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        next_boot_id(&LAST, now)
+    });
+    config.config_id.get_or_insert_with(|| {
+        let definitions = registry.registered_slugs().into_iter().map(|slug| {
+            registry
+                .scpd_xml(slug)
+                .expect("registered service has an SCPD")
+                .as_bytes()
+        });
+        config_fingerprint(std::iter::once(description_xml).chain(definitions))
+    });
+    Ok(())
+}
+
+// Wall time survives process restarts; the counter covers same-process starts within
+// a second and backwards clock adjustments. Wrap the wire value from MAX to 1.
+fn next_boot_id(last: &AtomicU64, now: u64) -> u64 {
+    last.fetch_max(now.saturating_sub(1), Ordering::Relaxed);
+    1 + last.fetch_add(1, Ordering::Relaxed) % MAX_BOOT_ID
+}
+
+fn config_fingerprint<'a>(documents: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    // FNV-1a is deterministic across platforms and builds. NUL delimits XML documents
+    // unambiguously (it cannot occur in XML). Only the low 24 bits go on the wire.
+    let mut hash = 0x811c9dc5_u32;
+    for xml in documents {
+        for byte in xml.iter().copied().chain([0]) {
+            hash = (hash ^ u32::from(byte)).wrapping_mul(0x01000193);
+        }
+    }
+    u64::from(hash) & MAX_CONFIG_ID
+}
+
 fn normalize_udn(raw: &str) -> String {
     if raw.starts_with("uuid:") {
         raw.to_string()
@@ -441,9 +503,12 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn resolve_advertise_host(ip: IpAddr) -> String {
+fn resolve_advertise_host(ip: IpAddr, ssdp: &SsdpConfig) -> String {
     if !ip.is_unspecified() {
         return ip.to_string();
+    }
+    if ip.is_ipv4() && ssdp.enabled && !ssdp.interface.is_unspecified() {
+        return ssdp.interface.to_string();
     }
     // Best-effort outbound IPv4 discovery without sending packets.
     if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0")
@@ -470,6 +535,59 @@ mod tests {
     use crate::memory::MemoryRenderer;
 
     #[test]
+    fn boot_id_advances_on_rapid_restarts_and_wraps() {
+        let last = AtomicU64::new(0);
+        assert_eq!(next_boot_id(&last, 123), 123);
+        assert_eq!(next_boot_id(&last, 123), 124);
+        assert_eq!(next_boot_id(&last, 120), 125);
+        assert_eq!(next_boot_id(&last, MAX_BOOT_ID), MAX_BOOT_ID);
+        assert_eq!(next_boot_id(&last, MAX_BOOT_ID + 1), 1);
+    }
+
+    #[test]
+    fn config_id_fingerprints_description_and_scpds() {
+        let hash = |desc: &str, scpd: &str| config_fingerprint([desc.as_bytes(), scpd.as_bytes()]);
+        let id = hash("description", "service");
+        assert!(id <= MAX_CONFIG_ID);
+        assert_eq!(id, hash("description", "service"));
+        assert_ne!(id, hash("renamed", "service"));
+        assert_ne!(id, hash("description", "updated service"));
+        assert_ne!(id, hash("descriptions", "ervice"));
+    }
+
+    #[tokio::test]
+    async fn identity_defaults_follow_the_served_xml_and_respect_valid_overrides() {
+        let server = MemoryRenderer::new("Room", "Player")
+            .into_server_builder()
+            .ssdp(SsdpConfig::disabled())
+            .start()
+            .await
+            .unwrap();
+        let resolve = |desc: &[u8], boot_id, config_id| {
+            let mut config = SsdpConfig {
+                boot_id,
+                config_id,
+                ..SsdpConfig::default()
+            };
+            resolve_ssdp_identity(&mut config, desc, &server.registry)?;
+            Ok::<_, ServerError>((config.boot_id.unwrap(), config.config_id.unwrap()))
+        };
+        let (first_boot, first_config) = resolve(b"first", None, None).unwrap();
+        let (next_boot, same_config) = resolve(b"first", None, None).unwrap();
+        assert!(next_boot > first_boot);
+        assert_eq!(first_config, same_config);
+        assert_ne!(resolve(b"renamed", None, None).unwrap().1, first_config);
+        assert_eq!(
+            resolve(b"first", Some(MAX_BOOT_ID), Some(0)).unwrap(),
+            (MAX_BOOT_ID, 0)
+        );
+        assert!(resolve(b"", Some(0), None).is_err());
+        assert!(resolve(b"", Some(MAX_BOOT_ID + 1), None).is_err());
+        assert!(resolve(b"", None, Some(MAX_CONFIG_ID + 1)).is_err());
+        server.shutdown().await;
+    }
+
+    #[test]
     fn helpers_normalize_udn_format_ipv6_and_filter_empty() {
         assert_eq!(normalize_udn("abc-123"), "uuid:abc-123");
         assert_eq!(normalize_udn("uuid:already"), "uuid:already");
@@ -479,7 +597,7 @@ mod tests {
         assert_eq!(format_host("::1"), "[::1]");
         assert_eq!(format_host("[::1]"), "[::1]");
         assert_eq!(
-            resolve_advertise_host(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            resolve_advertise_host(IpAddr::V4(Ipv4Addr::LOCALHOST), &SsdpConfig::default()),
             "127.0.0.1"
         );
     }
