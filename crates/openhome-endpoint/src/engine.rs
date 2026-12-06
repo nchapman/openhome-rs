@@ -260,7 +260,7 @@ struct ActiveSongcast {
 }
 
 /// Bound the amount of local PCM or startup silence retained for Songcast.
-const MAX_SONGCAST_PREBUFFER: Duration = Duration::from_millis(500);
+const MAX_SONGCAST_PREBUFFER: Duration = Duration::from_millis(1_000);
 
 fn send_songcast_halt(
     runtime: &tokio::runtime::Handle,

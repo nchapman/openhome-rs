@@ -224,6 +224,7 @@ impl SongcastReceiver {
                                         let _ = socket.send_to(&buf[..len], SocketAddr::V4(slave)).await;
                                     }
                                 }
+                                let had_gaps = reorder.has_gaps();
                                 match reorder.push(audio) {
                                     PushOutcome::Ready(frames) => {
                                         let freshly_in_order = frames.len() == 1;
@@ -238,12 +239,19 @@ impl SongcastReceiver {
                                         }
                                     }
                                     PushOutcome::GapDetected => {
-                                        // Trigger immediate resend on first gap detection.
-                                        let missing = reorder.missing_frames(MAX_RESEND_FRAMES_PER_REQ);
-                                        if !missing.is_empty()
-                                            && let Ok(bytes) = OhmMessage::Resend(missing).encode()
-                                        {
-                                            let _ = socket.send_to(&bytes, dest).await;
+                                        // Trigger one immediate resend on first gap detection;
+                                        // subsequent retries are paced by repair_tick so an
+                                        // out-of-order Wi-Fi burst cannot cause a resend storm.
+                                        if !had_gaps {
+                                            let missing =
+                                                reorder.missing_frames(MAX_RESEND_FRAMES_PER_REQ);
+                                            if !missing.is_empty()
+                                                && let Ok(bytes) =
+                                                    OhmMessage::Resend(missing).encode()
+                                            {
+                                                let _ = socket.send_to(&bytes, dest).await;
+                                                repair_tick.reset();
+                                            }
                                         }
                                     }
                                     PushOutcome::Duplicate => {}
@@ -481,5 +489,65 @@ mod tests {
             timing.schedule(&restart, now + Duration::from_millis(30), true),
             now + Duration::from_millis(130)
         );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_burst_sends_single_immediate_resend_not_storm() {
+        let fake_sender = tokio::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let sender_addr = fake_sender.local_addr().unwrap();
+        let uri = SongcastUri::Unicast(match sender_addr {
+            SocketAddr::V4(v4) => v4,
+            SocketAddr::V6(_) => unreachable!(),
+        });
+        let receiver = SongcastReceiver::connect(
+            &uri,
+            ReceiverConfig {
+                // Keep periodic repair_tick well outside our burst test window so we only
+                // observe immediate GapDetected resends.
+                repair_interval: Duration::from_secs(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Wait for initial Join packet so we know the receiver's UDP address.
+        let mut buf = [0u8; 2048];
+        let (_, peer) =
+            tokio::time::timeout(Duration::from_secs(1), fake_sender.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+
+        let make_frame = |frame: u32| {
+            let mut a = untimestamped(48_000, 0);
+            a.frame = frame;
+            OhmMessage::Audio(a).encode().unwrap()
+        };
+
+        // Frame 0 establishes the sequence, then skip frame 1 and send a burst of 20 frames.
+        fake_sender.send_to(&make_frame(0), peer).await.unwrap();
+        for f in 2..22 {
+            fake_sender.send_to(&make_frame(f), peer).await.unwrap();
+        }
+
+        // Count Resend requests received within 100 ms: must be exactly 1, not 20.
+        let mut resends = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout_at(deadline, fake_sender.recv_from(&mut buf)).await
+        {
+            if let Ok(OhmMessage::Resend(missing)) = OhmMessage::decode(&buf[..n]) {
+                assert_eq!(missing, vec![1]);
+                resends += 1;
+            }
+        }
+        assert_eq!(
+            resends, 1,
+            "expected 1 immediate resend for a 20-frame gap burst, got {resends}"
+        );
+        receiver.shutdown().await;
     }
 }

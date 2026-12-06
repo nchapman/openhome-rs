@@ -89,10 +89,10 @@ fn linux_alsa_buffer_frames(sample_rate: u32, min: u32, max: u32) -> u32 {
     target.clamp(min, max.max(min))
 }
 
-/// ~600 ms channel-aligned SPSC ring capacity so Songcast followers can buffer 250–500 ms
+/// ~1 s channel-aligned SPSC ring capacity so Songcast followers can buffer 500 ms
 /// latency plus Wi-Fi bursts without blocking the worker thread.
 fn ring_capacity_samples(out_rate: u32, out_channels: u16) -> usize {
-    ((out_rate as usize * 3) / 5 * usize::from(out_channels)).max(4096)
+    (out_rate as usize * usize::from(out_channels)).max(4096)
 }
 
 /// Compute `(deadline, tail)` offsets for [`SinkStream::drain`] from the current `output_delay`.
@@ -535,9 +535,9 @@ mod tests {
 
     #[test]
     fn ring_capacity_and_drain_window_cover_songcast_buffers() {
-        // 48 kHz stereo -> 600 ms = 28_800 frames = 57_600 samples.
-        assert_eq!(ring_capacity_samples(48_000, 2), 57_600);
-        assert_eq!(ring_capacity_samples(44_100, 2), 52_920);
+        // 48 kHz stereo -> 1 s = 48_000 frames = 96_000 samples.
+        assert_eq!(ring_capacity_samples(48_000, 2), 96_000);
+        assert_eq!(ring_capacity_samples(44_100, 2), 88_200);
         // Low rate/channel floor.
         assert_eq!(ring_capacity_samples(1_000, 1), 4096);
 

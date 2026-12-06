@@ -37,12 +37,13 @@ http-get:*:audio/x-aiff:*,\
 http-get:*:audio/ogg:*,\
 http-get:*:application/ogg:*";
 
-/// Default Songcast leader presentation latency (250 ms).
+/// Default Songcast leader presentation latency (500 ms).
 ///
 /// Exceeds `ohPipeline`'s 150 ms `kSenderMinLatency` floor so grouped followers
-/// have room for both OS audio buffers (~40-75 ms on PipeWire/ALSA) and real
-/// Wi-Fi 802.11 DTIM power-save bursts (~102-130 ms) without underrunning.
-pub const DEFAULT_SONGCAST_LATENCY_MS: u32 = 250;
+/// have room for OS audio buffers (~20-45 ms on CoreAudio/PipeWire), real
+/// Wi-Fi 802.11 power-save / background scan stalls (up to ~400 ms), and packet
+/// repair RTT without underrunning.
+pub const DEFAULT_SONGCAST_LATENCY_MS: u32 = 500;
 
 /// Callback invoked when the playback engine encounters a decode, network, or sink error.
 pub type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
@@ -771,6 +772,7 @@ impl OpenHomeEndpoint {
                 advertise_ip: Some(advertise_ip),
                 interface: config.songcast_interface,
                 latency_ms: config.songcast_latency_ms,
+                history_frames: (config.songcast_latency_ms as usize / 2).clamp(250, 2048),
                 ..SenderConfig::default()
             })
             .await?;
