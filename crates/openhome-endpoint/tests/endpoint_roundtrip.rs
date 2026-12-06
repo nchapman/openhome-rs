@@ -1574,3 +1574,176 @@ async fn songcast_drift_compensation_resync_and_source_handoff() {
     ep.shutdown().await;
     http_task.abort();
 }
+
+// Simulate a bounded DAC queue without opening an audio device. Record the time the
+// leading edge of each pulse leaves the queue, not the time write() accepts it.
+#[derive(Clone, Default)]
+struct MarkerSink {
+    times: Arc<std::sync::Mutex<Vec<Instant>>>,
+    device_delay: Duration,
+}
+
+impl MarkerSink {
+    fn count(&self) -> usize {
+        self.times.lock().unwrap().len()
+    }
+}
+
+struct MarkerStream {
+    spec: PcmSpec,
+    tail: Instant,
+    markers: MarkerSink,
+    high: bool,
+}
+
+impl AudioSink for MarkerSink {
+    fn name(&self) -> &str {
+        "silent marker clock"
+    }
+    fn open(&self, spec: PcmSpec) -> Result<Box<dyn SinkStream>, AudioError> {
+        Ok(Box::new(MarkerStream {
+            spec,
+            tail: Instant::now(),
+            markers: self.clone(),
+            high: false,
+        }))
+    }
+}
+
+impl SinkStream for MarkerStream {
+    fn output_delay(&self) -> Duration {
+        self.tail
+            .saturating_duration_since(Instant::now())
+            .max(self.markers.device_delay)
+    }
+    fn spec(&self) -> PcmSpec {
+        self.spec
+    }
+    fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
+        let frame_time =
+            |n: usize| Duration::from_secs_f64(n as f64 / self.spec.sample_rate as f64);
+        let frames = samples.chunks_exact(usize::from(self.spec.channels));
+        let duration = frame_time(frames.len());
+        let start = self.tail.max(Instant::now() + self.markers.device_delay);
+        for (i, f) in frames.enumerate() {
+            let high = f[0] > 0.005;
+            if high && !self.high {
+                self.markers
+                    .times
+                    .lock()
+                    .unwrap()
+                    .push(start + frame_time(i));
+            }
+            self.high = high;
+        }
+        self.tail = start + duration;
+        std::thread::sleep(
+            self.tail
+                .saturating_duration_since(Instant::now())
+                .saturating_sub(Duration::from_millis(250) + self.markers.device_delay),
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn same_songcast_samples_present_together_at_start_and_in_steady_state() {
+    check_marker_presentation(8, 45).await;
+}
+
+#[tokio::test]
+async fn grouped_leader_with_a_deep_device_pipeline_keeps_playing_in_real_time() {
+    check_marker_presentation(135, 45).await;
+    check_marker_presentation(280, 85).await;
+}
+
+async fn check_marker_presentation(leader_ms: u64, follower_ms: u64) {
+    let mut wav = synth_wav(48_000, 72_000, 0.0);
+    for frame in [480, 24_000, 60_000] {
+        for i in frame..frame + 64 {
+            wav[44 + i * 4..46 + i * 4].copy_from_slice(&24_000i16.to_le_bytes());
+        }
+    }
+    let (addr, http) = spawn_wav_http_server(wav, vec![]).await;
+    let sender = Arc::new(
+        SongcastSender::bind(SenderConfig {
+            bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    let local = Arc::new(MarkerSink {
+        device_delay: Duration::from_millis(leader_ms),
+        ..Default::default()
+    });
+    let remote = Arc::new(MarkerSink {
+        device_delay: Duration::from_millis(follower_ms),
+        ..Default::default()
+    });
+    let (leader, _events) = PlaybackEngine::spawn_with_sender(
+        local.clone(),
+        tokio::runtime::Handle::current(),
+        Arc::default(),
+        false,
+        Default::default(),
+        Some(sender.clone()),
+    );
+    let (follower, _events) =
+        PlaybackEngine::spawn(remote.clone(), tokio::runtime::Handle::current());
+    follower.send(EngineCommand::StartSongcast {
+        generation: 1,
+        uri: sender.uri().to_string(),
+        interface: Ipv4Addr::LOCALHOST,
+    });
+    assert!(wait_until(Duration::from_secs(2), || sender.active_receivers() == 1).await);
+    leader.send(EngineCommand::Load {
+        generation: 1,
+        uri: format!("http://{addr}/track1.wav"),
+        paused: false,
+    });
+    // A receiver that joins after both queues have filled must hear the same last
+    // pulse too. A one-off startup delay with unpaced burst sends fails this case.
+    assert!(wait_until(Duration::from_secs(2), || local.count() >= 2).await);
+    let late = Arc::new(MarkerSink {
+        device_delay: Duration::from_millis(follower_ms),
+        ..Default::default()
+    });
+    let (joiner, _events) = PlaybackEngine::spawn(late.clone(), tokio::runtime::Handle::current());
+    joiner.send(EngineCommand::StartSongcast {
+        generation: 1,
+        uri: sender.uri().to_string(),
+        interface: Ipv4Addr::LOCALHOST,
+    });
+    assert!(
+        wait_until(Duration::from_secs(4), || remote.count() >= 3
+            && local.count() >= 3
+            && late.count() >= 1)
+        .await
+    );
+    leader.shutdown_async().await;
+    follower.shutdown_async().await;
+    joiner.shutdown_async().await;
+    http.abort();
+    let local_times = local.times.lock().unwrap();
+    // Alignment alone isn't enough: both outputs could have stalled together.
+    assert!(
+        (local_times[2] - local_times[0]).abs_diff(Duration::from_millis(1240))
+            < Duration::from_millis(25)
+    );
+    let mut offsets: Vec<_> = local_times
+        .iter()
+        .zip(remote.times.lock().unwrap().iter())
+        .map(|(&a, &b)| a.max(b) - a.min(b))
+        .collect();
+    let a = local_times[2];
+    let b = late.times.lock().unwrap()[0];
+    offsets.push(a.max(b) - a.min(b));
+    eprintln!(
+        "{leader_ms}/{follower_ms} ms devices: same-sample presentation offsets (startup, steady x2, midstream join): {offsets:?}"
+    );
+    assert!(
+        offsets.iter().all(|&d| d < Duration::from_millis(25)),
+        "same-sample presentation offsets: {offsets:?}"
+    );
+}

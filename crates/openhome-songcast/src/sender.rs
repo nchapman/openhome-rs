@@ -108,7 +108,6 @@ struct SenderState {
     /// Bounded history of pre-encoded wire packets (with `RESENT` flag pre-set) for `OhmMessage::Resend`.
     history: VecDeque<(u32, Vec<u8>)>,
     max_history: usize,
-    latency_ms: u32,
     receiver_expiry: Duration,
 }
 
@@ -165,6 +164,7 @@ pub struct SongcastSender {
     advertise_ip: Option<Ipv4Addr>,
     multicast_dest: Option<SocketAddrV4>,
     state: Arc<Mutex<SenderState>>,
+    latency_ms: u32,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -220,7 +220,6 @@ impl SongcastSender {
             primary: None,
             history: VecDeque::with_capacity(config.history_frames),
             max_history: config.history_frames.max(1),
-            latency_ms: config.latency_ms,
             receiver_expiry: config.receiver_expiry,
         }));
 
@@ -256,6 +255,7 @@ impl SongcastSender {
             socket,
             local_addr,
             advertise_ip: config.advertise_ip,
+            latency_ms: config.latency_ms,
             multicast_dest,
             state,
             shutdown_tx,
@@ -276,6 +276,15 @@ impl SongcastSender {
                 let ip = self.advertise_ip.unwrap_or(*self.local_addr.ip());
                 SongcastUri::Unicast(SocketAddrV4::new(ip, self.local_addr.port()))
             }
+        }
+    }
+
+    /// Configured presentation lead (zero on the wire selects the protocol default).
+    pub fn presentation_latency_ms(&self) -> u32 {
+        if self.latency_ms == 0 {
+            DEFAULT_LATENCY_MS
+        } else {
+            self.latency_ms
         }
     }
 
@@ -337,6 +346,19 @@ impl SongcastSender {
         pcm_be: Vec<u8>,
         halt: bool,
     ) -> Result<u32, SongcastError> {
+        self.send_audio_with_latency(format, pcm_be, halt, self.latency_ms)
+            .await
+    }
+
+    /// As [`Self::send_audio`], but advertise the presentation lead selected by a
+    /// local playback pipeline instead of the sender's configured default.
+    pub async fn send_audio_with_latency(
+        &self,
+        format: &AudioFormat,
+        pcm_be: Vec<u8>,
+        halt: bool,
+        latency_ms: u32,
+    ) -> Result<u32, SongcastError> {
         let bytes_per_sample_frame =
             (usize::from(format.bit_depth) / 8).max(1) * usize::from(format.channels).max(1);
         let samples = (pcm_be.len() / bytes_per_sample_frame).min(usize::from(u16::MAX)) as u16;
@@ -366,7 +388,7 @@ impl SongcastSender {
 
                 let network_timestamp =
                     duration_to_ticks(now.saturating_duration_since(st.epoch), format.sample_rate);
-                let media_latency = latency_ms_to_ticks(st.latency_ms, format.sample_rate);
+                let media_latency = latency_ms_to_ticks(latency_ms, format.sample_rate);
 
                 let audio = OhmAudio {
                     flags: AudioFlags(flags),

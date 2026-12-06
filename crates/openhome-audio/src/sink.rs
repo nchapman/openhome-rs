@@ -25,6 +25,12 @@ pub trait SinkStream {
     /// Stream format this output was opened with.
     fn spec(&self) -> PcmSpec;
 
+    /// Estimated time until the first frame of the next write reaches the output.
+    /// Include queued audio and device latency. Synchronous sinks may return zero.
+    fn output_delay(&self) -> Duration {
+        Duration::ZERO
+    }
+
     /// Write interleaved normalized `f32` samples (`-1.0..=1.0`), blocking for backpressure
     /// if the output buffer is full.
     fn write(&mut self, samples: &[f32]) -> Result<(), AudioError>;

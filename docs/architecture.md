@@ -46,3 +46,11 @@
 - Every packet starts with the 8-byte `Ohm` header (`"Ohm "` magic, major version `1`, message type, 16-bit big-endian total length).
 - Audio packets carry PCM/encoded frames, sample rate, bit depth, channels, track sample counter, and network timestamp for clock-pulling synchronization.
 - `openhome-server` wires `Sender:1` and `Receiver:1` directly to `Product` sources (`Visible = true` on Receiver for Kazoo compatibility; `Stop` on Receiver does not reset `SourceIndex` for BubbleUPnP compatibility).
+
+### Endpoint presentation timing
+
+For grouped Playlist playback, the leader estimates when the **first sample of each packet** will reach its output: the sink's next-write delay plus the duration of PCM still waiting on the worker. It paces UDP sends against this estimate and advertises the remaining lead in `media_latency`. Without receivers the worker writes decoder blocks directly to the sink.
+
+The follower maps the packet timestamp and latency to a local deadline. It subtracts its own output delay when padding at startup or resync; during playback the difference between its queued duration and the remaining lead contributes to bounded resampler correction. Buffered custom sinks should implement `SinkStream::output_delay`. CPAL estimates this from the ring at the negotiated **output** rate and the callback's playback timestamp.
+
+These are presentation estimates, not a shared hardware clock. One-way network delay, backend timestamp accuracy, DSP or wireless latency downstream of the reported device, and overruns/underruns limit synchronization. The endpoint budgets up to 250 ms of prebuffer; a follower whose device alone needs longer than the available lead cannot meet that deadline.

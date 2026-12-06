@@ -1,7 +1,7 @@
 //! Real OS hardware audio output sink powered by `cpal` (CoreAudio / ALSA / WASAPI).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -113,10 +113,25 @@ impl AudioSink for CpalSink {
         let ch = usize::from(out_channels.max(1));
         let stack_step = if ch <= 512 { (512 / ch) * ch } else { ch };
 
+        // Publish the expected end of this callback buffer in our monotonic clock.
+        // CPAL timestamps describe its first frame, not the next ring-buffer frame.
+        let epoch = Instant::now();
+        let callback_end_ns = Arc::new(AtomicU64::new(0));
+        let cb_end = Arc::clone(&callback_end_ns);
+        let note_callback = move |samples: usize, info: &cpal::OutputCallbackInfo| {
+            let ts = info.timestamp();
+            let device_delay = ts.playback.duration_since(&ts.callback).unwrap_or_default();
+            let buffer = Duration::from_secs_f64((samples / ch) as f64 / f64::from(out_rate));
+            cb_end.store(
+                (epoch.elapsed() + device_delay + buffer).as_nanos() as u64,
+                Ordering::Release,
+            );
+        };
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 &config,
-                move |out: &mut [f32], _| {
+                move |out: &mut [f32], info| {
+                    note_callback(out.len(), info);
                     cb_ring.pop_into(out);
                     for s in out.iter_mut() {
                         if !s.is_finite() {
@@ -136,7 +151,8 @@ impl AudioSink for CpalSink {
                 };
                 device.build_output_stream(
                     &config,
-                    move |out: &mut [i16], _| {
+                    move |out: &mut [i16], info| {
+                        note_callback(out.len(), info);
                         let mut stack_buf = [0.0f32; 512];
                         let buf: &mut [f32] = if ch <= 512 {
                             &mut stack_buf[..stack_step]
@@ -168,7 +184,8 @@ impl AudioSink for CpalSink {
                 };
                 device.build_output_stream(
                     &config,
-                    move |out: &mut [i32], _| {
+                    move |out: &mut [i32], info| {
+                        note_callback(out.len(), info);
                         let mut stack_buf = [0.0f32; 512];
                         let buf: &mut [f32] = if ch <= 512 {
                             &mut stack_buf[..stack_step]
@@ -200,7 +217,8 @@ impl AudioSink for CpalSink {
                 };
                 device.build_output_stream(
                     &config,
-                    move |out: &mut [u16], _| {
+                    move |out: &mut [u16], info| {
+                        note_callback(out.len(), info);
                         let mut stack_buf = [0.0f32; 512];
                         let buf: &mut [f32] = if ch <= 512 {
                             &mut stack_buf[..stack_step]
@@ -234,9 +252,23 @@ impl AudioSink for CpalSink {
 
         stream.play().map_err(|e| AudioError::Sink(e.to_string()))?;
 
+        // The first callback establishes device latency. Without it a receiver can
+        // double-count an entire hardware period when computing its startup pad.
+        // Don't hang open() if a device starts late or fails to invoke the callback.
+        let startup = Instant::now();
+        while callback_end_ns.load(Ordering::Acquire) == 0
+            && startup.elapsed() < Duration::from_millis(25)
+            && !failed.load(Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Ok(Box::new(CpalStream {
             spec,
             _stream: stream,
+            epoch,
+            callback_end_ns,
+            out_rate,
+            out_channels,
             ring,
             failed,
             adapter: PcmAdapter::new(spec, out_rate, out_channels),
@@ -248,6 +280,10 @@ impl AudioSink for CpalSink {
 struct CpalStream {
     spec: PcmSpec,
     _stream: cpal::Stream,
+    epoch: Instant,
+    callback_end_ns: Arc<AtomicU64>,
+    out_rate: u32,
+    out_channels: u16,
     ring: Arc<SpscRingBuffer>,
     failed: Arc<AtomicBool>,
     adapter: PcmAdapter,
@@ -257,6 +293,13 @@ struct CpalStream {
 impl SinkStream for CpalStream {
     fn spec(&self) -> PcmSpec {
         self.spec
+    }
+
+    fn output_delay(&self) -> Duration {
+        let frames = self.ring.len() / usize::from(self.out_channels);
+        let device_tail = Duration::from_nanos(self.callback_end_ns.load(Ordering::Acquire));
+        device_tail.saturating_sub(self.epoch.elapsed())
+            + Duration::from_secs_f64(frames as f64 / f64::from(self.out_rate))
     }
 
     fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
@@ -298,12 +341,18 @@ impl SinkStream for CpalStream {
     }
 
     fn drain(&mut self) {
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(500);
+        let tail = (now + self.output_delay()).min(deadline);
         while !self.ring.is_empty()
             && !self.failed.load(Ordering::Acquire)
             && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(5));
+        }
+        // Empty ring means handed to CPAL, not yet played.
+        if !self.failed.load(Ordering::Acquire) {
+            std::thread::sleep(tail.saturating_duration_since(Instant::now()));
         }
     }
 }
