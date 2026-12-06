@@ -1,6 +1,8 @@
 # openhome-rs
 
 [![CI](https://github.com/nchapman/openhome-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/nchapman/openhome-rs/actions/workflows/ci.yml)
+[![Release](https://github.com/nchapman/openhome-rs/actions/workflows/release.yml/badge.svg)](https://github.com/nchapman/openhome-rs/actions/workflows/release.yml)
+[![Docker](https://github.com/nchapman/openhome-rs/actions/workflows/docker.yml/badge.svg)](https://github.com/nchapman/openhome-rs/actions/workflows/docker.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MSRV: 1.89](https://img.shields.io/badge/MSRV-1.89-orange.svg)](Cargo.toml)
 
@@ -105,6 +107,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Prebuilt Binaries & Docker
+
+Each `v*` tag publishes `openhome-endpoint` release binaries (tarballs with SHA-256 checksums) for:
+
+- macOS Apple Silicon (`aarch64-apple-darwin`) and Intel (`x86_64-apple-darwin`)
+- Linux x86_64 (`x86_64-unknown-linux-gnu`) and arm64 (`aarch64-unknown-linux-gnu`)
+
+Download from the [releases page](https://github.com/nchapman/openhome-rs/releases).
+
+A multi-arch Docker image (`linux/amd64`, `linux/arm64`) is published to
+[GHCR](https://github.com/nchapman/openhome-rs/pkgs/container/openhome-rs):
+
+```sh
+docker pull ghcr.io/nchapman/openhome-rs:latest
+
+# SSDP discovery and Songcast need multicast, so run with host networking:
+docker run --network host ghcr.io/nchapman/openhome-rs:latest \
+  --room "Living Room" --name "OpenHome Endpoint"
+```
+
+Build it yourself with `docker build -t openhome-endpoint .`.
 
 ## Workspace Crates
 
