@@ -38,7 +38,16 @@ jobs:
       - name: Build openhome-endpoint
         run: cargo build --release -p openhome-endpoint --target ${{ matrix.target }}
       - name: Test openhome-endpoint
-        run: cargo test -p openhome-endpoint --target ${{ matrix.target }}
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            # Serialize the real-time pacing tests: the small macOS runners
+            # oversubscribe their cores when cargo runs them in parallel,
+            # which blows the ±25 ms marker-presentation tolerances.
+            cargo test -p openhome-endpoint --target ${{ matrix.target }} -- --test-threads=1
+          else
+            cargo test -p openhome-endpoint --target ${{ matrix.target }}
+          fi
+        shell: bash
       - name: Smoke test binary
         run: "./target/${{ matrix.target }}/release/openhome-endpoint --help"
       - name: Package artifact

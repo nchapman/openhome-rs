@@ -1819,9 +1819,10 @@ async fn check_marker_presentation_with_latency(
     http.abort();
     let local_times = local.times.lock().unwrap();
     // Alignment alone isn't enough: both outputs could have stalled together.
+    let pacing_deviation = (local_times[2] - local_times[0]).abs_diff(Duration::from_millis(1240));
     assert!(
-        (local_times[2] - local_times[0]).abs_diff(Duration::from_millis(1240))
-            < Duration::from_millis(25)
+        pacing_deviation < Duration::from_millis(25),
+        "marker 1\u{2192}3 pacing deviated {pacing_deviation:?} from 1240 ms"
     );
     let mut offsets: Vec<_> = local_times
         .iter()
