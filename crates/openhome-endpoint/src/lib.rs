@@ -8,7 +8,7 @@ pub mod endpoint;
 pub mod engine;
 pub mod error;
 
-pub use endpoint::{EndpointConfig, OpenHomeEndpoint};
+pub use endpoint::{DEFAULT_SONGCAST_LATENCY_MS, EndpointConfig, OpenHomeEndpoint};
 pub use engine::{EngineCommand, EngineEvent, PlaybackEngine};
 pub use error::EndpointError;
 pub use openhome_audio::{

@@ -569,6 +569,7 @@ impl PcmAdapter {
             return;
         }
         if self.is_passthrough() {
+            self.reset();
             out.extend_from_slice(&input[..in_frames * self.in_channels]);
             return;
         }
@@ -618,6 +619,7 @@ impl PcmAdapter {
 
         if self.in_rate == self.out_rate && self.rate_adjust_ppm.abs() < 0.5 {
             out.extend_from_slice(src);
+            self.reset();
             return;
         }
 
@@ -836,5 +838,28 @@ mod tests {
         );
         drift.set_rate_adjust_ppm(f64::NAN);
         assert!(drift.is_passthrough());
+    }
+
+    #[test]
+    fn pcm_adapter_does_not_leak_stale_prev_frame_across_passthrough() {
+        let mut adapter = PcmAdapter::new(PcmSpec::new(48_000, 2, 16), 48_000, 2);
+        let mut out = Vec::new();
+        // Process a non-zero pulse while rate adjustment is active.
+        adapter.set_rate_adjust_ppm(10.0);
+        let pulse = vec![0.5f32; 240 * 2];
+        adapter.process(&pulse, &mut out);
+        // Switch to passthrough for a silence block.
+        adapter.set_rate_adjust_ppm(0.0);
+        let silence = vec![0.0f32; 240 * 2];
+        adapter.process(&silence, &mut out);
+        // Re-enable rate adjustment on the next silence block: must stay silent,
+        // never interpolating with the stale pulse sample from before passthrough.
+        adapter.set_rate_adjust_ppm(10.0);
+        adapter.process(&silence, &mut out);
+        let peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            peak < 1e-6,
+            "stale prev_frame leaked across passthrough: peak={peak}"
+        );
     }
 }

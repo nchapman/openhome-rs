@@ -1619,6 +1619,9 @@ impl SinkStream for MarkerStream {
             .saturating_duration_since(Instant::now())
             .max(self.markers.device_delay)
     }
+    fn hardware_delay(&self) -> Duration {
+        self.markers.device_delay
+    }
     fn spec(&self) -> PcmSpec {
         self.spec
     }
@@ -1679,7 +1682,27 @@ async fn follower_with_unavoidable_device_delay_still_renders_pcm() {
     check_marker_presentation(8, 280, 0).await;
 }
 
+#[tokio::test]
+async fn default_endpoint_latency_aligns_realistic_os_device_delays() {
+    check_marker_presentation_with_latency(
+        25,
+        75,
+        0,
+        openhome_endpoint::DEFAULT_SONGCAST_LATENCY_MS,
+    )
+    .await;
+}
+
 async fn check_marker_presentation(leader_ms: u64, follower_ms: u64, stall_ms: u64) {
+    check_marker_presentation_with_latency(leader_ms, follower_ms, stall_ms, 100).await;
+}
+
+async fn check_marker_presentation_with_latency(
+    leader_ms: u64,
+    follower_ms: u64,
+    stall_ms: u64,
+    sender_latency_ms: u32,
+) {
     let mut wav = synth_wav(48_000, 72_000, 0.0);
     for frame in [480, 24_000, 60_000] {
         for i in frame..frame + 64 {
@@ -1690,6 +1713,7 @@ async fn check_marker_presentation(leader_ms: u64, follower_ms: u64, stall_ms: u
     let sender = Arc::new(
         SongcastSender::bind(SenderConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            latency_ms: sender_latency_ms,
             ..Default::default()
         })
         .await

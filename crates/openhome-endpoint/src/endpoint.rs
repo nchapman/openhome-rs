@@ -37,6 +37,13 @@ http-get:*:audio/x-aiff:*,\
 http-get:*:audio/ogg:*,\
 http-get:*:application/ogg:*";
 
+/// Default Songcast leader presentation latency (250 ms).
+///
+/// Exceeds `ohPipeline`'s 150 ms `kSenderMinLatency` floor so grouped followers
+/// have room for both OS audio buffers (~40-75 ms on PipeWire/ALSA) and real
+/// Wi-Fi 802.11 DTIM power-save bursts (~102-130 ms) without underrunning.
+pub const DEFAULT_SONGCAST_LATENCY_MS: u32 = 250;
+
 /// Callback invoked when the playback engine encounters a decode, network, or sink error.
 pub type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -62,6 +69,8 @@ pub struct EndpointConfig {
     pub enable_sender: bool,
     /// Optional explicit UDP bind address for the Songcast Sender (defaults to ephemeral unicast).
     pub songcast_sender_addr: Option<SocketAddrV4>,
+    /// Songcast leader presentation latency in milliseconds (defaults to [`DEFAULT_SONGCAST_LATENCY_MS`]).
+    pub songcast_latency_ms: u32,
     /// Whether `Playlist.Insert` is allowed to open `file://` or local filesystem paths.
     ///
     /// Defaults to `false` (only `http://` and `https://` URIs are accepted) so unauthenticated
@@ -97,6 +106,7 @@ impl Default for EndpointConfig {
             songcast_interface: Ipv4Addr::UNSPECIFIED,
             enable_sender: true,
             songcast_sender_addr: None,
+            songcast_latency_ms: DEFAULT_SONGCAST_LATENCY_MS,
             allow_local_files: false,
             sink: Arc::new(NullSink::realtime()),
             on_error: None,
@@ -760,6 +770,7 @@ impl OpenHomeEndpoint {
                 bind_addr,
                 advertise_ip: Some(advertise_ip),
                 interface: config.songcast_interface,
+                latency_ms: config.songcast_latency_ms,
                 ..SenderConfig::default()
             })
             .await?;

@@ -260,7 +260,7 @@ struct ActiveSongcast {
 }
 
 /// Bound the amount of local PCM or startup silence retained for Songcast.
-const MAX_SONGCAST_PREBUFFER: Duration = Duration::from_millis(250);
+const MAX_SONGCAST_PREBUFFER: Duration = Duration::from_millis(500);
 
 fn send_songcast_halt(
     runtime: &tokio::runtime::Handle,
@@ -422,10 +422,7 @@ fn write_playlist_pcm(
             // A decoder stall or a gapless handoff can leave less than the target
             // queued. Tell a newly joining receiver when *this* sample will play.
             let lead = active.group.presentation_lead(active.sink.as_ref());
-            let wire_ms = lead
-                .as_micros()
-                .div_ceil(1000)
-                .clamp(1, u128::from(u32::MAX)) as u32;
+            let wire_ms = ((lead.as_micros() + 500) / 1000).clamp(1, u128::from(u32::MAX)) as u32;
             let _ = runtime.block_on(sender.send_audio_with_latency(
                 &fmt,
                 pcm_be_buf.clone(),

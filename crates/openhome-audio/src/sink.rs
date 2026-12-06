@@ -31,6 +31,13 @@ pub trait SinkStream {
         Duration::ZERO
     }
 
+    /// Unavoidable output device latency, excluding samples queued in the sink's
+    /// own software ring buffer. Used by Songcast followers so a device whose
+    /// first callback fires after `open()` still reports its true hardware floor.
+    fn hardware_delay(&self) -> Duration {
+        Duration::ZERO
+    }
+
     /// Write interleaved normalized `f32` samples (`-1.0..=1.0`), blocking for backpressure
     /// if the output buffer is full.
     fn write(&mut self, samples: &[f32]) -> Result<(), AudioError>;

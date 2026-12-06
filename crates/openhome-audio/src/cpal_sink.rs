@@ -59,7 +59,16 @@ fn negotiate_cpal_config(
             let ch_diff = ch.abs_diff(spec.channels);
             let rate_diff = rate.abs_diff(spec.sample_rate);
             let score: Score = (downmix_pen, ch_diff, rate_diff, fmt_rank);
-            let cfg = range.with_sample_rate(cpal::SampleRate(rate)).into();
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut cfg: cpal::StreamConfig = range.with_sample_rate(cpal::SampleRate(rate)).into();
+            #[cfg(target_os = "linux")]
+            if let cpal::SupportedBufferSize::Range { min, max } = *range.buffer_size() {
+                // cpal's ALSA BufferSize::Default requests a 100 ms ring, which stacks on
+                // PipeWire/DSP latency (~150 ms total). Request a ~22 ms power-of-2 ALSA
+                // ring instead; build_stream falls back to Default if the driver rejects it.
+                let target = (rate / 48).max(256).next_power_of_two();
+                cfg.buffer_size = cpal::BufferSize::Fixed(target.clamp(min, max));
+            }
             if best.as_ref().is_none_or(|(b, _, _)| score < *b) {
                 best = Some((score, cfg, fmt));
             }
@@ -98,166 +107,190 @@ impl AudioSink for CpalSink {
         let out_rate = config.sample_rate.0;
         let out_channels = config.channels;
 
-        // ~250ms channel-aligned lock-free SPSC ring buffer between worker and OS callback.
-        let min_samples = (out_rate as usize * usize::from(out_channels) / 4).max(4096);
+        // ~600ms channel-aligned lock-free SPSC ring buffer between worker and OS callback
+        // so Songcast followers can buffer 250-500 ms latency plus Wi-Fi bursts without blocking.
+        let min_samples = ((out_rate as usize * 3) / 5 * usize::from(out_channels)).max(4096);
         let ring = Arc::new(SpscRingBuffer::new(min_samples, out_channels));
         let failed = Arc::new(AtomicBool::new(false));
-
-        let cb_ring = Arc::clone(&ring);
-        let err_flag = Arc::clone(&failed);
-        let err_fn = move |_err| {
-            err_flag.store(true, Ordering::Release);
-        };
-
-        // Zero-allocation RT callback chunking (fixed stack buffer, channel-aligned).
-        let ch = usize::from(out_channels.max(1));
-        let stack_step = if ch <= 512 { (512 / ch) * ch } else { ch };
-
-        // Publish the expected end of this callback buffer in our monotonic clock.
-        // CPAL timestamps describe its first frame, not the next ring-buffer frame.
         let epoch = Instant::now();
         let callback_end_ns = Arc::new(AtomicU64::new(0));
-        let cb_end = Arc::clone(&callback_end_ns);
-        let note_callback = move |samples: usize, info: &cpal::OutputCallbackInfo| {
-            let ts = info.timestamp();
-            let device_delay = ts.playback.duration_since(&ts.callback).unwrap_or_default();
-            let buffer = Duration::from_secs_f64((samples / ch) as f64 / f64::from(out_rate));
-            cb_end.store(
-                (epoch.elapsed() + device_delay + buffer).as_nanos() as u64,
-                Ordering::Release,
-            );
+        let hw_delay_ns = Arc::new(AtomicU64::new(0));
+
+        let build_for_config = |cfg: &cpal::StreamConfig| {
+            let cb_ring = Arc::clone(&ring);
+            let err_flag = Arc::clone(&failed);
+            let err_fn = move |_err| {
+                err_flag.store(true, Ordering::Release);
+            };
+
+            // Zero-allocation RT callback chunking (fixed stack buffer, channel-aligned).
+            let ch = usize::from(out_channels.max(1));
+            let stack_step = if ch <= 512 { (512 / ch) * ch } else { ch };
+
+            // Publish the expected end of this callback buffer in our monotonic clock.
+            // CPAL timestamps describe its first frame, not the next ring-buffer frame.
+            // Use monotonic fetch_max so split SRC remainder callbacks (e.g. CoreAudio
+            // 48 kHz on a 44.1 kHz device) cannot move the playout horizon backwards.
+            let cb_end = Arc::clone(&callback_end_ns);
+            let cb_hw = Arc::clone(&hw_delay_ns);
+            let note_callback =
+                move |cb_now: Duration, samples: usize, info: &cpal::OutputCallbackInfo| {
+                    let ts = info.timestamp();
+                    let device_delay = ts.playback.duration_since(&ts.callback).unwrap_or_default();
+                    let buffer =
+                        Duration::from_secs_f64((samples / ch) as f64 / f64::from(out_rate));
+                    let total_hw = device_delay + buffer;
+                    let end_ns = (cb_now + total_hw).as_nanos().min(u128::from(u64::MAX)) as u64;
+                    cb_end.fetch_max(end_ns, Ordering::AcqRel);
+                    let hw_ns = total_hw.as_nanos().min(u128::from(u64::MAX)) as u64;
+                    cb_hw.fetch_max(hw_ns, Ordering::AcqRel);
+                };
+            match sample_format {
+                cpal::SampleFormat::F32 => device.build_output_stream(
+                    cfg,
+                    move |out: &mut [f32], info| {
+                        let cb_now = epoch.elapsed();
+                        cb_ring.pop_into(out);
+                        note_callback(cb_now, out.len(), info);
+                        for s in out.iter_mut() {
+                            if !s.is_finite() {
+                                *s = 0.0;
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                ),
+                cpal::SampleFormat::I16 => {
+                    // Pre-allocated fallback only if an exotic device has >512 channels.
+                    let mut scratch = if ch > 512 {
+                        vec![0.0f32; ch]
+                    } else {
+                        Vec::new()
+                    };
+                    device.build_output_stream(
+                        cfg,
+                        move |out: &mut [i16], info| {
+                            let cb_now = epoch.elapsed();
+                            let mut stack_buf = [0.0f32; 512];
+                            let buf: &mut [f32] = if ch <= 512 {
+                                &mut stack_buf[..stack_step]
+                            } else {
+                                &mut scratch[..ch]
+                            };
+                            for chunk in out.chunks_mut(buf.len()) {
+                                let len = chunk.len();
+                                cb_ring.pop_into(&mut buf[..len]);
+                                for (dst, &s) in chunk.iter_mut().zip(&buf[..len]) {
+                                    let clean = if s.is_finite() {
+                                        s.clamp(-1.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    *dst = (clean * 32_767.0) as i16;
+                                }
+                            }
+                            note_callback(cb_now, out.len(), info);
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                cpal::SampleFormat::I32 => {
+                    let mut scratch = if ch > 512 {
+                        vec![0.0f32; ch]
+                    } else {
+                        Vec::new()
+                    };
+                    device.build_output_stream(
+                        cfg,
+                        move |out: &mut [i32], info| {
+                            let cb_now = epoch.elapsed();
+                            let mut stack_buf = [0.0f32; 512];
+                            let buf: &mut [f32] = if ch <= 512 {
+                                &mut stack_buf[..stack_step]
+                            } else {
+                                &mut scratch[..ch]
+                            };
+                            for chunk in out.chunks_mut(buf.len()) {
+                                let len = chunk.len();
+                                cb_ring.pop_into(&mut buf[..len]);
+                                for (dst, &s) in chunk.iter_mut().zip(&buf[..len]) {
+                                    let clean = if s.is_finite() {
+                                        s.clamp(-1.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    *dst = (clean * 2_147_483_647.0) as i32;
+                                }
+                            }
+                            note_callback(cb_now, out.len(), info);
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                cpal::SampleFormat::U16 => {
+                    let mut scratch = if ch > 512 {
+                        vec![0.0f32; ch]
+                    } else {
+                        Vec::new()
+                    };
+                    device.build_output_stream(
+                        cfg,
+                        move |out: &mut [u16], info| {
+                            let cb_now = epoch.elapsed();
+                            let mut stack_buf = [0.0f32; 512];
+                            let buf: &mut [f32] = if ch <= 512 {
+                                &mut stack_buf[..stack_step]
+                            } else {
+                                &mut scratch[..ch]
+                            };
+                            for chunk in out.chunks_mut(buf.len()) {
+                                let len = chunk.len();
+                                cb_ring.pop_into(&mut buf[..len]);
+                                for (dst, &s) in chunk.iter_mut().zip(&buf[..len]) {
+                                    let clean = if s.is_finite() {
+                                        s.clamp(-1.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    *dst = ((clean * 0.5 + 0.5) * 65_535.0) as u16;
+                                }
+                            }
+                            note_callback(cb_now, out.len(), info);
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                other => {
+                    return Err(AudioError::Sink(format!(
+                        "unsupported cpal output sample format: {other:?}"
+                    )));
+                }
+            }
+            .map_err(|e| AudioError::Sink(e.to_string()))
         };
-        let stream = match sample_format {
-            cpal::SampleFormat::F32 => device.build_output_stream(
-                &config,
-                move |out: &mut [f32], info| {
-                    note_callback(out.len(), info);
-                    cb_ring.pop_into(out);
-                    for s in out.iter_mut() {
-                        if !s.is_finite() {
-                            *s = 0.0;
-                        }
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => {
-                // Pre-allocated fallback only if an exotic device has >512 channels.
-                let mut scratch = if ch > 512 {
-                    vec![0.0f32; ch]
-                } else {
-                    Vec::new()
-                };
-                device.build_output_stream(
-                    &config,
-                    move |out: &mut [i16], info| {
-                        note_callback(out.len(), info);
-                        let mut stack_buf = [0.0f32; 512];
-                        let buf: &mut [f32] = if ch <= 512 {
-                            &mut stack_buf[..stack_step]
-                        } else {
-                            &mut scratch[..ch]
-                        };
-                        for chunk in out.chunks_mut(buf.len()) {
-                            let len = chunk.len();
-                            cb_ring.pop_into(&mut buf[..len]);
-                            for (dst, &s) in chunk.iter_mut().zip(&buf[..len]) {
-                                let clean = if s.is_finite() {
-                                    s.clamp(-1.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                *dst = (clean * 32_767.0) as i16;
-                            }
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
+
+        let stream = match build_for_config(&config) {
+            Ok(s) => s,
+            Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+                let mut fallback = config.clone();
+                fallback.buffer_size = cpal::BufferSize::Default;
+                build_for_config(&fallback)?
             }
-            cpal::SampleFormat::I32 => {
-                let mut scratch = if ch > 512 {
-                    vec![0.0f32; ch]
-                } else {
-                    Vec::new()
-                };
-                device.build_output_stream(
-                    &config,
-                    move |out: &mut [i32], info| {
-                        note_callback(out.len(), info);
-                        let mut stack_buf = [0.0f32; 512];
-                        let buf: &mut [f32] = if ch <= 512 {
-                            &mut stack_buf[..stack_step]
-                        } else {
-                            &mut scratch[..ch]
-                        };
-                        for chunk in out.chunks_mut(buf.len()) {
-                            let len = chunk.len();
-                            cb_ring.pop_into(&mut buf[..len]);
-                            for (dst, &s) in chunk.iter_mut().zip(&buf[..len]) {
-                                let clean = if s.is_finite() {
-                                    s.clamp(-1.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                *dst = (clean * 2_147_483_647.0) as i32;
-                            }
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
-            }
-            cpal::SampleFormat::U16 => {
-                let mut scratch = if ch > 512 {
-                    vec![0.0f32; ch]
-                } else {
-                    Vec::new()
-                };
-                device.build_output_stream(
-                    &config,
-                    move |out: &mut [u16], info| {
-                        note_callback(out.len(), info);
-                        let mut stack_buf = [0.0f32; 512];
-                        let buf: &mut [f32] = if ch <= 512 {
-                            &mut stack_buf[..stack_step]
-                        } else {
-                            &mut scratch[..ch]
-                        };
-                        for chunk in out.chunks_mut(buf.len()) {
-                            let len = chunk.len();
-                            cb_ring.pop_into(&mut buf[..len]);
-                            for (dst, &s) in chunk.iter_mut().zip(&buf[..len]) {
-                                let clean = if s.is_finite() {
-                                    s.clamp(-1.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                *dst = ((clean * 0.5 + 0.5) * 65_535.0) as u16;
-                            }
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
-            }
-            other => {
-                return Err(AudioError::Sink(format!(
-                    "unsupported cpal output sample format: {other:?}"
-                )));
-            }
-        }
-        .map_err(|e| AudioError::Sink(e.to_string()))?;
+            Err(err) => return Err(err),
+        };
 
         stream.play().map_err(|e| AudioError::Sink(e.to_string()))?;
 
-        // The first callback establishes device latency. Without it a receiver can
-        // double-count an entire hardware period when computing its startup pad.
-        // Don't hang open() if a device starts late or fails to invoke the callback.
+        // The first callback establishes device latency (typically 20-45 ms on CoreAudio/PipeWire).
+        // Without it a receiver can double-count a hardware period on startup. Don't hang open()
+        // if a suspended device wakes slowly; FollowerOutput also tracks hardware_delay() live.
         let startup = Instant::now();
         while callback_end_ns.load(Ordering::Acquire) == 0
-            && startup.elapsed() < Duration::from_millis(25)
+            && startup.elapsed() < Duration::from_millis(150)
             && !failed.load(Ordering::Acquire)
         {
             std::thread::sleep(Duration::from_millis(1));
@@ -267,6 +300,7 @@ impl AudioSink for CpalSink {
             _stream: stream,
             epoch,
             callback_end_ns,
+            hw_delay_ns,
             out_rate,
             out_channels,
             ring,
@@ -282,6 +316,7 @@ struct CpalStream {
     _stream: cpal::Stream,
     epoch: Instant,
     callback_end_ns: Arc<AtomicU64>,
+    hw_delay_ns: Arc<AtomicU64>,
     out_rate: u32,
     out_channels: u16,
     ring: Arc<SpscRingBuffer>,
@@ -300,6 +335,10 @@ impl SinkStream for CpalStream {
         let device_tail = Duration::from_nanos(self.callback_end_ns.load(Ordering::Acquire));
         device_tail.saturating_sub(self.epoch.elapsed())
             + Duration::from_secs_f64(frames as f64 / f64::from(self.out_rate))
+    }
+
+    fn hardware_delay(&self) -> Duration {
+        Duration::from_nanos(self.hw_delay_ns.load(Ordering::Acquire))
     }
 
     fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
@@ -342,8 +381,9 @@ impl SinkStream for CpalStream {
 
     fn drain(&mut self) {
         let now = Instant::now();
-        let deadline = now + Duration::from_millis(500);
-        let tail = (now + self.output_delay()).min(deadline);
+        let delay = self.output_delay();
+        let deadline = now + (delay + Duration::from_millis(250)).min(Duration::from_secs(2));
+        let tail = (now + delay).min(deadline);
         while !self.ring.is_empty()
             && !self.failed.load(Ordering::Acquire)
             && Instant::now() < deadline

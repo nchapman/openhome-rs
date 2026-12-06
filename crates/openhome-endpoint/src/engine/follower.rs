@@ -122,10 +122,16 @@ impl FollowerOutput {
     ) -> Result<(), AudioError> {
         let spec = sink.spec();
         let channels = usize::from(spec.channels);
-        // An empty device may already take longer than the advertised pipeline.
-        // Target best-effort playout in that case, not a deadline that would
-        // require discarding every packet forever.
-        let latency = media_latency_duration(frame.media_latency, spec.sample_rate);
+        // An empty device may already take longer than the advertised pipeline,
+        // or its first callback may fire after open() on a suspended sink.
+        // Target best-effort playout in that case instead of discarding packets forever.
+        self.device_floor = self.device_floor.max(sink.hardware_delay());
+        let rate_for_latency = if frame.sample_rate > 0 {
+            frame.sample_rate
+        } else {
+            spec.sample_rate
+        };
+        let latency = media_latency_duration(frame.media_latency, rate_for_latency);
         let deadline = deadline + self.device_floor.saturating_sub(latency);
         let queued = sink.output_delay();
         let now = Instant::now();
@@ -160,6 +166,9 @@ impl FollowerOutput {
             adapter.process(pcm, &mut self.scratch);
             self.scratch.as_mut_slice()
         } else {
+            if let Some(adapter) = self.adapter.as_mut() {
+                adapter.reset();
+            }
             pcm
         };
         gain_ramp.apply(out_samples, spec.channels, spec.sample_rate);
@@ -236,6 +245,95 @@ mod tests {
             present.max(deadline) - present.min(deadline) < Duration::from_millis(10),
             "phase error {:?}",
             present.max(deadline) - present.min(deadline)
+        );
+    }
+
+    #[test]
+    fn late_waking_high_latency_device_does_not_discard_stream() {
+        struct LateWakeSink {
+            spec: PcmSpec,
+            woke: bool,
+            written_samples: usize,
+        }
+        impl SinkStream for LateWakeSink {
+            fn spec(&self) -> PcmSpec {
+                self.spec
+            }
+            fn output_delay(&self) -> Duration {
+                if self.woke {
+                    Duration::from_millis(150)
+                } else {
+                    Duration::ZERO
+                }
+            }
+            fn hardware_delay(&self) -> Duration {
+                self.output_delay()
+            }
+            fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
+                self.written_samples += samples.len();
+                Ok(())
+            }
+        }
+
+        let spec = PcmSpec::new(48_000, 2, 16);
+        // open() returned before the first audio callback fired (device_floor = 0).
+        let mut sink = LateWakeSink {
+            spec,
+            woke: false,
+            written_samples: 0,
+        };
+        let mut out = FollowerOutput::new(sink.output_delay());
+        let mut scratch = Vec::new();
+        let mut gain = GainRamp::new(1.0, 1.0);
+        let frame = OhmAudio {
+            flags: openhome_songcast::AudioFlags(0),
+            samples: 240,
+            frame: 0,
+            network_timestamp: 0,
+            media_latency: openhome_songcast::latency_ms_to_ticks(100, 48_000),
+            media_timestamp: 0,
+            sample_start: 0,
+            samples_total: 0,
+            sample_rate: 48_000,
+            bit_rate: 1_536_000,
+            volume_offset: 0,
+            bit_depth: 16,
+            channels: 2,
+            codec: "PCM".into(),
+            audio: vec![0x20; 240 * 4],
+        };
+        // First packet arrives before callback wakes, then the device wakes at 150 ms.
+        let now = Instant::now();
+        out.write(
+            &mut sink,
+            &frame,
+            now + Duration::from_millis(95),
+            0.0,
+            &mut scratch,
+            &mut gain,
+        )
+        .unwrap();
+        sink.woke = true;
+        sink.written_samples = 0;
+        for i in 1..=20u64 {
+            let t = Instant::now();
+            out.write(
+                &mut sink,
+                &frame,
+                t + Duration::from_millis(95),
+                0.0,
+                &mut scratch,
+                &mut gain,
+            )
+            .unwrap();
+            let _ = i;
+        }
+        // Without dynamic hardware_delay tracking, FollowerPhase sees 55 ms late on every
+        // 5 ms packet and trims all 240 frames to empty after the 4-packet hysteresis window.
+        assert!(
+            sink.written_samples >= 240 * 2 * 16,
+            "expected sustained PCM writes after late wake, only got {} samples",
+            sink.written_samples
         );
     }
 }

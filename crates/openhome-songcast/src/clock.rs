@@ -151,20 +151,25 @@ impl ClockSync {
                 let arrival_offset = local_elapsed_ns - remote_elapsed_ns;
                 // Queueing can only delay reception. Take an earlier observation
                 // immediately (important for a late join), but let the minimum
-                // rise only at oscillator speeds, not with a burst of late UDP.
-                const MAX_CLOCK_PPM: i128 = 5000;
+                // rise only at realistic crystal oscillator speeds (<= 500 ppm,
+                // matching PcmAdapter's rate-adjust bound), not with Wi-Fi bursts.
+                const MAX_CLOCK_PPM: i128 = 500;
                 let delta_ns = i128::from(delta_ticks.max(0)) * 1_000_000_000 / tps;
                 let ceiling = self.offset_ns + delta_ns * MAX_CLOCK_PPM / 1_000_000 + 1;
                 self.offset_ns = arrival_offset.min(ceiling);
                 self.samples_seen += 1;
 
-                if arrival_offset <= ceiling && local_elapsed_ns >= 500_000_000 {
+                if arrival_offset < ceiling && local_elapsed_ns >= 1_000_000_000 {
                     // Measure frequency between low-delay arrivals only. If a
                     // newly discovered floor implies an impossible oscillator,
                     // replace the old anchor without pulling the playback rate.
                     let ppm = -(arrival_offset as f64) * 1_000_000.0 / local_elapsed_ns as f64;
                     if ppm.abs() <= MAX_CLOCK_PPM as f64 {
-                        self.skew_ppm = ppm;
+                        self.skew_ppm = if self.skew_ppm == 0.0 {
+                            ppm
+                        } else {
+                            self.skew_ppm * 0.75 + ppm * 0.25
+                        };
                     }
                     self.base_remote = self.remote_unwrapped;
                     self.base_local_ns = local_ns;
@@ -278,5 +283,51 @@ mod tests {
         sync.reset(44_100);
         assert_eq!(sync.observations(), 0);
         assert_eq!(sync.skew_ppm(), 0.0);
+    }
+
+    #[test]
+    fn sustained_wifi_powersave_stall_does_not_creep_offset_or_corrupt_skew() {
+        let epoch = Instant::now();
+        let mut sync = ClockSync::with_epoch(48_000, epoch);
+
+        // 1 s clean baseline, then 3 s of sustained +100 ms Wi-Fi power-save
+        // buffering (matching xfold wlan0 DTIM sleeps), then clean again.
+        for ms in (0..=5000).step_by(5) {
+            let send = Duration::from_millis(ms);
+            let delay_ms = if (1000..4000).contains(&ms) { 100 } else { 0 };
+            let mapped = sync.observe_send_time(
+                duration_to_ticks(send, 48_000),
+                epoch + Duration::from_millis(ms + delay_ms),
+            );
+            assert!(
+                (mapped - epoch).abs_diff(send) < Duration::from_millis(2),
+                "offset crept to {:?} at {ms} ms",
+                (mapped - epoch).abs_diff(send)
+            );
+            assert!(
+                sync.skew_ppm().abs() < 5.0,
+                "wifi powersave corrupted skew to {} ppm at {ms} ms",
+                sync.skew_ppm()
+            );
+        }
+    }
+
+    #[test]
+    fn clock_sync_tracks_negative_oscillator_skew() {
+        let epoch = Instant::now();
+        let mut sync = ClockSync::with_epoch(48_000, epoch);
+        // Sender running -100 ppm slower than local clock over 2 seconds.
+        for i in 0..=200u64 {
+            let local_elapsed = Duration::from_millis(i * 10);
+            let remote_elapsed_ns = (local_elapsed.as_nanos() as f64 * 0.9999) as u128;
+            let remote_ticks =
+                ((remote_elapsed_ns * u128::from(TICKS_PER_SEC_48K)) / 1_000_000_000) as u32;
+            sync.observe_send_time(remote_ticks, epoch + local_elapsed);
+        }
+        assert!(
+            (sync.skew_ppm() + 100.0).abs() < 15.0,
+            "expected ~-100ppm skew, got {}",
+            sync.skew_ppm()
+        );
     }
 }
