@@ -30,6 +30,78 @@ impl CpalSink {
     }
 }
 
+/// Tracks the hardware playout horizon and peak hardware delay reported by `cpal` callbacks.
+struct CallbackClock {
+    callback_end_ns: AtomicU64,
+    hw_delay_ns: AtomicU64,
+}
+
+impl CallbackClock {
+    fn new() -> Self {
+        Self {
+            callback_end_ns: AtomicU64::new(0),
+            hw_delay_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn has_callback(&self) -> bool {
+        self.callback_end_ns.load(Ordering::Acquire) != 0
+    }
+
+    /// Record a callback firing at `cb_now` (elapsed since stream open) with OS-reported
+    /// `device_delay` and `frames` pulled from the ring buffer.
+    ///
+    /// Uses monotonic `fetch_max` so split SRC remainder callbacks (e.g. CoreAudio 48 kHz on a
+    /// 44.1 kHz device) cannot move the playout horizon or hardware delay backwards.
+    fn record_callback(
+        &self,
+        cb_now: Duration,
+        device_delay: Duration,
+        frames: usize,
+        sample_rate: u32,
+    ) {
+        let buffer = Duration::from_secs_f64(frames as f64 / f64::from(sample_rate.max(1)));
+        let total_hw = device_delay + buffer;
+        let end_ns = (cb_now + total_hw).as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.callback_end_ns.fetch_max(end_ns, Ordering::AcqRel);
+        let hw_ns = total_hw.as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.hw_delay_ns.fetch_max(hw_ns, Ordering::AcqRel);
+    }
+
+    fn output_delay_at(&self, now: Duration, queued_frames: usize, sample_rate: u32) -> Duration {
+        let device_tail = Duration::from_nanos(self.callback_end_ns.load(Ordering::Acquire));
+        device_tail.saturating_sub(now)
+            + Duration::from_secs_f64(queued_frames as f64 / f64::from(sample_rate.max(1)))
+    }
+
+    fn hardware_delay(&self) -> Duration {
+        Duration::from_nanos(self.hw_delay_ns.load(Ordering::Acquire))
+    }
+}
+
+/// Target ~22 ms power-of-2 ALSA buffer size clamped to the driver's supported range.
+///
+/// `cpal`'s ALSA `BufferSize::Default` requests a 100 ms ring, which stacks on PipeWire/DSP
+/// latency (~150 ms total). Used on Linux; kept unconditionally compiled for unit testing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_alsa_buffer_frames(sample_rate: u32, min: u32, max: u32) -> u32 {
+    let target = (sample_rate / 48).max(256).next_power_of_two();
+    target.clamp(min, max.max(min))
+}
+
+/// ~600 ms channel-aligned SPSC ring capacity so Songcast followers can buffer 250–500 ms
+/// latency plus Wi-Fi bursts without blocking the worker thread.
+fn ring_capacity_samples(out_rate: u32, out_channels: u16) -> usize {
+    ((out_rate as usize * 3) / 5 * usize::from(out_channels)).max(4096)
+}
+
+/// Compute `(deadline, tail)` offsets for [`SinkStream::drain`] from the current `output_delay`.
+fn drain_window(delay: Duration) -> (Duration, Duration) {
+    let deadline = (delay + Duration::from_millis(250)).min(Duration::from_secs(2));
+    let tail = delay.min(deadline);
+    (deadline, tail)
+}
+
 fn negotiate_cpal_config(
     device: &cpal::Device,
     spec: PcmSpec,
@@ -63,11 +135,8 @@ fn negotiate_cpal_config(
             let mut cfg: cpal::StreamConfig = range.with_sample_rate(cpal::SampleRate(rate)).into();
             #[cfg(target_os = "linux")]
             if let cpal::SupportedBufferSize::Range { min, max } = *range.buffer_size() {
-                // cpal's ALSA BufferSize::Default requests a 100 ms ring, which stacks on
-                // PipeWire/DSP latency (~150 ms total). Request a ~22 ms power-of-2 ALSA
-                // ring instead; build_stream falls back to Default if the driver rejects it.
-                let target = (rate / 48).max(256).next_power_of_two();
-                cfg.buffer_size = cpal::BufferSize::Fixed(target.clamp(min, max));
+                // build_stream falls back to Default if the driver rejects the fixed size.
+                cfg.buffer_size = cpal::BufferSize::Fixed(linux_alsa_buffer_frames(rate, min, max));
             }
             if best.as_ref().is_none_or(|(b, _, _)| score < *b) {
                 best = Some((score, cfg, fmt));
@@ -107,14 +176,11 @@ impl AudioSink for CpalSink {
         let out_rate = config.sample_rate.0;
         let out_channels = config.channels;
 
-        // ~600ms channel-aligned lock-free SPSC ring buffer between worker and OS callback
-        // so Songcast followers can buffer 250-500 ms latency plus Wi-Fi bursts without blocking.
-        let min_samples = ((out_rate as usize * 3) / 5 * usize::from(out_channels)).max(4096);
+        let min_samples = ring_capacity_samples(out_rate, out_channels);
         let ring = Arc::new(SpscRingBuffer::new(min_samples, out_channels));
         let failed = Arc::new(AtomicBool::new(false));
         let epoch = Instant::now();
-        let callback_end_ns = Arc::new(AtomicU64::new(0));
-        let hw_delay_ns = Arc::new(AtomicU64::new(0));
+        let clock = Arc::new(CallbackClock::new());
 
         let build_for_config = |cfg: &cpal::StreamConfig| {
             let cb_ring = Arc::clone(&ring);
@@ -127,23 +193,12 @@ impl AudioSink for CpalSink {
             let ch = usize::from(out_channels.max(1));
             let stack_step = if ch <= 512 { (512 / ch) * ch } else { ch };
 
-            // Publish the expected end of this callback buffer in our monotonic clock.
-            // CPAL timestamps describe its first frame, not the next ring-buffer frame.
-            // Use monotonic fetch_max so split SRC remainder callbacks (e.g. CoreAudio
-            // 48 kHz on a 44.1 kHz device) cannot move the playout horizon backwards.
-            let cb_end = Arc::clone(&callback_end_ns);
-            let cb_hw = Arc::clone(&hw_delay_ns);
+            let cb_clock = Arc::clone(&clock);
             let note_callback =
                 move |cb_now: Duration, samples: usize, info: &cpal::OutputCallbackInfo| {
                     let ts = info.timestamp();
                     let device_delay = ts.playback.duration_since(&ts.callback).unwrap_or_default();
-                    let buffer =
-                        Duration::from_secs_f64((samples / ch) as f64 / f64::from(out_rate));
-                    let total_hw = device_delay + buffer;
-                    let end_ns = (cb_now + total_hw).as_nanos().min(u128::from(u64::MAX)) as u64;
-                    cb_end.fetch_max(end_ns, Ordering::AcqRel);
-                    let hw_ns = total_hw.as_nanos().min(u128::from(u64::MAX)) as u64;
-                    cb_hw.fetch_max(hw_ns, Ordering::AcqRel);
+                    cb_clock.record_callback(cb_now, device_delay, samples / ch, out_rate);
                 };
             match sample_format {
                 cpal::SampleFormat::F32 => device.build_output_stream(
@@ -289,7 +344,7 @@ impl AudioSink for CpalSink {
         // Without it a receiver can double-count a hardware period on startup. Don't hang open()
         // if a suspended device wakes slowly; FollowerOutput also tracks hardware_delay() live.
         let startup = Instant::now();
-        while callback_end_ns.load(Ordering::Acquire) == 0
+        while !clock.has_callback()
             && startup.elapsed() < Duration::from_millis(150)
             && !failed.load(Ordering::Acquire)
         {
@@ -299,8 +354,7 @@ impl AudioSink for CpalSink {
             spec,
             _stream: stream,
             epoch,
-            callback_end_ns,
-            hw_delay_ns,
+            clock,
             out_rate,
             out_channels,
             ring,
@@ -315,8 +369,7 @@ struct CpalStream {
     spec: PcmSpec,
     _stream: cpal::Stream,
     epoch: Instant,
-    callback_end_ns: Arc<AtomicU64>,
-    hw_delay_ns: Arc<AtomicU64>,
+    clock: Arc<CallbackClock>,
     out_rate: u32,
     out_channels: u16,
     ring: Arc<SpscRingBuffer>,
@@ -332,13 +385,12 @@ impl SinkStream for CpalStream {
 
     fn output_delay(&self) -> Duration {
         let frames = self.ring.len() / usize::from(self.out_channels);
-        let device_tail = Duration::from_nanos(self.callback_end_ns.load(Ordering::Acquire));
-        device_tail.saturating_sub(self.epoch.elapsed())
-            + Duration::from_secs_f64(frames as f64 / f64::from(self.out_rate))
+        self.clock
+            .output_delay_at(self.epoch.elapsed(), frames, self.out_rate)
     }
 
     fn hardware_delay(&self) -> Duration {
-        Duration::from_nanos(self.hw_delay_ns.load(Ordering::Acquire))
+        self.clock.hardware_delay()
     }
 
     fn write(&mut self, samples: &[f32]) -> Result<(), AudioError> {
@@ -381,9 +433,9 @@ impl SinkStream for CpalStream {
 
     fn drain(&mut self) {
         let now = Instant::now();
-        let delay = self.output_delay();
-        let deadline = now + (delay + Duration::from_millis(250)).min(Duration::from_secs(2));
-        let tail = (now + delay).min(deadline);
+        let (deadline_offset, tail_offset) = drain_window(self.output_delay());
+        let deadline = now + deadline_offset;
+        let tail = now + tail_offset;
         while !self.ring.is_empty()
             && !self.failed.load(Ordering::Acquire)
             && Instant::now() < deadline
@@ -394,5 +446,115 @@ impl SinkStream for CpalStream {
         if !self.failed.load(Ordering::Acquire) {
             std::thread::sleep(tail.saturating_duration_since(Instant::now()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_clock_tracks_hardware_and_ring_delay_until_horizon_expires() {
+        let clock = CallbackClock::new();
+        assert!(!clock.has_callback());
+        assert_eq!(clock.hardware_delay(), Duration::ZERO);
+        assert_eq!(
+            clock.output_delay_at(Duration::from_millis(10), 480, 48_000),
+            Duration::from_millis(10)
+        );
+
+        // Callback fires at t=20ms with 12ms OS latency + 512 frames (~10.67ms) at 48 kHz.
+        clock.record_callback(
+            Duration::from_millis(20),
+            Duration::from_millis(12),
+            512,
+            48_000,
+        );
+        assert!(clock.has_callback());
+        let hw_ms = clock.hardware_delay().as_secs_f64() * 1000.0;
+        assert!((hw_ms - 22.6667).abs() < 0.05, "hw_ms={hw_ms}");
+
+        // 5 ms later with 2400 frames (50 ms) queued in the ring -> ~67.67 ms total delay.
+        let delay_ms = clock
+            .output_delay_at(Duration::from_millis(25), 2400, 48_000)
+            .as_secs_f64()
+            * 1000.0;
+        assert!((delay_ms - 67.6667).abs() < 0.05, "delay_ms={delay_ms}");
+
+        // Once wall clock passes the callback horizon, device tail saturates at zero.
+        let expired = clock.output_delay_at(Duration::from_millis(100), 480, 48_000);
+        assert_eq!(expired, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn callback_clock_ignores_split_remainder_callback_regressions() {
+        let clock = CallbackClock::new();
+        // Simulates macOS CoreAudio 48 kHz on a 44.1 kHz hardware clock:
+        // 512-frame callback with 10.67 ms device latency followed immediately by a 45-frame
+        // remainder callback with 1 ms device latency.
+        clock.record_callback(
+            Duration::from_millis(50),
+            Duration::from_micros(10_667),
+            512,
+            48_000,
+        );
+        let before_delay = clock.output_delay_at(Duration::from_micros(50_200), 0, 48_000);
+        let before_hw = clock.hardware_delay();
+
+        clock.record_callback(
+            Duration::from_micros(50_100),
+            Duration::from_millis(1),
+            45,
+            48_000,
+        );
+        let after_delay = clock.output_delay_at(Duration::from_micros(50_200), 0, 48_000);
+        let after_hw = clock.hardware_delay();
+
+        assert_eq!(
+            after_delay, before_delay,
+            "remainder callback regressed playout horizon"
+        );
+        assert_eq!(
+            after_hw, before_hw,
+            "remainder callback shrank hardware_delay"
+        );
+    }
+
+    #[test]
+    fn linux_alsa_buffer_frames_targets_22ms_power_of_two_within_driver_bounds() {
+        assert_eq!(linux_alsa_buffer_frames(44_100, 64, 16_384), 1024);
+        assert_eq!(linux_alsa_buffer_frames(48_000, 64, 16_384), 1024);
+        assert_eq!(linux_alsa_buffer_frames(96_000, 64, 16_384), 2048);
+        assert_eq!(linux_alsa_buffer_frames(192_000, 64, 16_384), 4096);
+        // Low sample rates floor at 256 frames before driver clamping.
+        assert_eq!(linux_alsa_buffer_frames(8_000, 64, 16_384), 256);
+        // Driver min/max constraints always win.
+        assert_eq!(linux_alsa_buffer_frames(48_000, 2048, 8192), 2048);
+        assert_eq!(linux_alsa_buffer_frames(48_000, 128, 512), 512);
+    }
+
+    #[test]
+    fn ring_capacity_and_drain_window_cover_songcast_buffers() {
+        // 48 kHz stereo -> 600 ms = 28_800 frames = 57_600 samples.
+        assert_eq!(ring_capacity_samples(48_000, 2), 57_600);
+        assert_eq!(ring_capacity_samples(44_100, 2), 52_920);
+        // Low rate/channel floor.
+        assert_eq!(ring_capacity_samples(1_000, 1), 4096);
+
+        let (deadline, tail) = drain_window(Duration::from_millis(450));
+        assert_eq!(tail, Duration::from_millis(450));
+        assert_eq!(deadline, Duration::from_millis(700));
+
+        // Pathological delay is bounded at 2 s.
+        let (capped_deadline, capped_tail) = drain_window(Duration::from_secs(5));
+        assert_eq!(capped_deadline, Duration::from_secs(2));
+        assert_eq!(capped_tail, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cpal_sink_constructors_report_expected_names() {
+        assert_eq!(CpalSink::default_device().name(), "cpal:default");
+        assert_eq!(CpalSink::default().name(), "cpal:default");
+        assert_eq!(CpalSink::named("DAC").name(), "DAC");
     }
 }
